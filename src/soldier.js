@@ -51,13 +51,12 @@ const _bz = new THREE.Vector3();
 const _basisM = new THREE.Matrix4();
 // Обычная посадка в правой кисти: подобрана под бег, шаг и присед
 const WEAPON_BASIS = weaponBasis(HAND_BARREL_DIR, HAND_UP_HINT, new THREE.Quaternion());
-const WEAPON_BASIS_INV = WEAPON_BASIS.clone().invert();
 
 // ---------- Хват винтовки двумя руками ----------
 // Обычная посадка не подходит для позы стрельбы: там левая кисть ближе и ниже (расхождение 19–24°),
 // и ствол задирался на 10–15° вверх, а левая рука съезжала с цевья. Поэтому каждый кадр ствол
 // доворачивается к левой кисти — так, как винтовку держат руки в самой анимации.
-const GRIP_PIVOT = new THREE.Vector3(0, 8, 2); // ладонь правой кисти (см): вокруг неё доворачиваем винтовку
+// Пистолетная рукоять при этом всегда остаётся в кулаке правой руки (см. measureGripPose).
 const SUPPORT_ANGLE = [25, 45]; // ° от обычной посадки: до 25° ствол идёт к левой кисти, дальше 45° — обычная посадка
 const SUPPORT_DIST = [10, 14, 52, 58]; // см: левая кисть держит цевьё на расстоянии 14–52 см от правой
 const GRIP_SMOOTH = 0.05; // с: сглаживание доворота, чтобы винтовка не дрожала
@@ -79,16 +78,35 @@ const SWAY_ROLL_PER_M = 0.26; // рад на метр разницы высот�
 const HEAD_STABILIZE = 0.7; // голова гасит 70% поворота плеч — взгляд остаётся впереди
 const SWAY_SMOOTH = 0.06; // с
 
+// ---------- Левая рука на цевье ----------
+// В беге, приседе и при реакции на попадание левая кисть в клипах висит в воздухе или не обхватывает
+// цевьё. Поэтому поверх клипа левая рука тянется к цевью (IK плечо → локоть → кисть), а пальцы обеих рук
+// берут позу из клипа стрельбы, где они обхватывают оружие.
+const PALM_HALF_THICKNESS = 1.6; // см: от кости кисти до кожи ладони
+const FINGERS = ['Thumb', 'Index', 'Middle', 'Ring', 'Pinky'];
+const TRIGGER_FINGER = 'Index'; // указательный палец правой руки оставляем как в клипе: он лежит вдоль спуска
+// Минимальный сгиб суставов пальцев (у костяшки, в середине, у кончика) — чтобы обхватывали оружие
+const MIN_FINGER_CURL = [40, 55, 35].map((deg) => THREE.MathUtils.degToRad(deg));
+// Пальцы левой руки догибаются (или разгибаются), пока не лягут на цевьё: шаг и предел на каждый сустав
+const FINGER_HALF_THICKNESS = 0.9; // см: от кости пальца до кожи
+const WRAP_STEP = THREE.MathUtils.degToRad(2);
+const MAX_WRAP = THREE.MathUtils.degToRad(30);
+
+// Точки в координатах модели оружия (её единицы, до масштаба scale):
+// grip — середина пистолетной рукояти, handguard — ось цевья (x — где можно держать, y — высота оси,
+// r — радиус), muzzle — срез ствола.
 const WEAPON_SPECS = {
   M4: {
     scale: 17.5, // ≈90 см в мировых метрах
-    offset: new THREE.Vector3(2, 16, 4),
-    muzzle: new THREE.Vector3(3.61, 0.18, 0),
+    grip: new THREE.Vector3(-0.12, -0.1, 0),
+    handguard: { x: [1.4, 2.2], y: 0.635, r: 0.17 },
+    muzzle: new THREE.Vector3(3.61, 0.638, 0),
   },
   AK: {
     scale: 28.0, // ≈87 см в мировых метрах
-    offset: new THREE.Vector3(2, -3, -1),
-    muzzle: new THREE.Vector3(2.92, 0.28, 0),
+    grip: new THREE.Vector3(-0.05, -0.1, 0),
+    handguard: { x: [1.38, 1.78], y: 0.5, r: 0.14 },
+    muzzle: new THREE.Vector3(2.92, 0.54, 0),
   },
 };
 
@@ -120,6 +138,44 @@ function rotateBoneWorld(bone, qWorld) {
   bone.quaternion.premultiply(_qLocal);
 }
 const _qLocal = new THREE.Quaternion();
+const _qHand = new THREE.Quaternion();
+const _ikTarget = new THREE.Vector3();
+const _ia = new THREE.Vector3();
+const _ib = new THREE.Vector3();
+const _ic = new THREE.Vector3();
+const _it = new THREE.Vector3();
+const _iu = new THREE.Vector3();
+const _iv = new THREE.Vector3();
+const _iq = new THREE.Quaternion();
+
+/**
+ * IK для руки из двух костей: кисть end приходит в target (с весом weight).
+ * Сначала локоть сгибается так, чтобы плечо–кисть стало нужной длины (в той же плоскости, что
+ * в клипе, — локоть остаётся на своём месте), потом вся рука поворачивается в плече к цели.
+ */
+function solveTwoBoneIK(upper, lower, end, target, weight) {
+  upper.getWorldPosition(_ia);
+  lower.getWorldPosition(_ib);
+  end.getWorldPosition(_ic);
+  _it.copy(_ic).lerp(target, weight);
+  const lab = _ia.distanceTo(_ib);
+  const lbc = _ib.distanceTo(_ic);
+  const lat = THREE.MathUtils.clamp(_ia.distanceTo(_it), Math.abs(lab - lbc) + 1e-4, lab + lbc - 1e-4);
+
+  // 1. Локоть
+  _iu.subVectors(_ia, _ib);
+  _iv.subVectors(_ic, _ib);
+  const current = _iu.angleTo(_iv);
+  const wanted = Math.acos(THREE.MathUtils.clamp((lab * lab + lbc * lbc - lat * lat) / (2 * lab * lbc), -1, 1));
+  _iu.cross(_iv);
+  if (_iu.lengthSq() > 1e-12) rotateBoneWorld(lower, _iq.setFromAxisAngle(_iu.normalize(), wanted - current));
+
+  // 2. Плечо
+  end.getWorldPosition(_ic);
+  _iu.subVectors(_ic, _ia).normalize();
+  _iv.subVectors(_it, _ia).normalize();
+  rotateBoneWorld(upper, _iq.setFromUnitVectors(_iu, _iv));
+}
 
 /** Загружает .glb один раз; потом из него можно создать сколько угодно солдат или винтовок. */
 export function loadSoldierModel(url) {
@@ -266,8 +322,10 @@ export class Soldier {
     this.rightHand = hand;
     this.leftHand = this.root.getObjectByName('mixamorigLeftHand');
     this.weaponSpec = spec;
-    this.weaponBasePos = spec.offset.clone(); // положение винтовки в кисти при текущем довороте
+    this.fistCenter = new THREE.Vector3(0, 10, 4); // центр кулака правой руки (см), уточняет measureGripPose
     this.gripQuat = WEAPON_BASIS.clone(); // текущий (сглаженный) поворот винтовки в кисти
+    this.weaponBasePos = new THREE.Vector3(); // положение винтовки в кисти при текущем довороте
+    this.updateWeaponBasePos();
     this.weapon = weaponGltf.scene.clone(true);
     this.weapon.traverse((obj) => {
       if (obj.isMesh) {
@@ -297,10 +355,33 @@ export class Soldier {
     this.upperSpine = this.spineChain.slice(-2); // Spine1 и Spine2: на них раскачиваются плечи
     this.hipsBone = this.root.getObjectByName('mixamorigHips');
     this.rightArmBone = this.root.getObjectByName('mixamorigRightArm');
+    // Левая рука для IK на цевье: плечо и предплечье (кисть — this.leftHand)
+    this.leftArm = ['mixamorigLeftArm', 'mixamorigLeftForeArm'].map((n) => this.root.getObjectByName(n));
+    if (!this.leftArm.every(Boolean)) this.leftArm = null;
+    // Пальцы, которые обхватывают оружие (позу берём из клипа стрельбы)
+    this.gripFingers = [];
+    for (const side of ['Left', 'Right']) {
+      for (const finger of FINGERS) {
+        if (side === 'Right' && finger === TRIGGER_FINGER) continue;
+        for (let j = 1; j <= 3; j++) {
+          const bone = this.root.getObjectByName(`mixamorig${side}Hand${finger}${j}`);
+          if (bone) this.gripFingers.push({ bone, quat: bone.quaternion.clone() });
+        }
+      }
+    }
+    this.support = null; // где лежит левая кисть относительно оружия (measureGripPose)
     // Кости, которые код поворачивает поверх клипа. AnimationMixer перезаписывает кость, только если
     // значение в клипе изменилось с прошлого кадра, — в почти неподвижных клипах (присед, стрельба)
     // добавки копились бы кадр за кадром. Поэтому перед mixer.update возвращаем им чистую позу клипа.
-    this.proceduralBones = [this.hipsBone, ...this.spineChain, this.headBone, this.rightArmBone].filter(Boolean);
+    this.proceduralBones = [
+      this.hipsBone,
+      ...this.spineChain,
+      this.headBone,
+      this.rightArmBone,
+      ...(this.leftArm ?? []),
+      this.leftHand,
+      ...this.gripFingers.map((f) => f.bone),
+    ].filter(Boolean);
     this.cleanPose = this.proceduralBones.map((b) => b.quaternion.clone());
     // Сдвиг фазы медленного переноса веса — чтобы два бойца не качались синхронно
     this.swayPhase = name.length * 1.7;
@@ -351,6 +432,7 @@ export class Soldier {
     this.baseY = 0.035 - minFoot;
     this.footRestY = 0.035;
     this.actions.idle.stop();
+    this.measureGripPose();
     this.proceduralBones.forEach((b, i) => this.cleanPose[i].copy(b.quaternion)); // то, что сейчас записал миксер
 
     this.mixer.addEventListener('finished', (e) => this.onClipFinished(e.action));
@@ -385,7 +467,7 @@ export class Soldier {
     this.swayRoll = 0;
     this.aimYawBias = 0;
     this.gripQuat.copy(WEAPON_BASIS);
-    this.weaponBasePos.copy(this.weaponSpec.offset);
+    this.updateWeaponBasePos();
     this.weapon.quaternion.copy(this.gripQuat);
     this.weapon.position.copy(this.weaponBasePos);
 
@@ -466,8 +548,12 @@ export class Soldier {
     this.fadeTo('death', { restart: true, blend: 0.12 });
   }
 
-  /** Двигаться по точкам маршрута, перепрыгивая препятствия jumpOver; в конце — endState. */
-  followRoute({ points, jumpOver = [], endState = 'idle', moveState = 'run' }) {
+  /**
+   * Двигаться по точкам маршрута, перепрыгивая препятствия jumpOver; в конце — endState.
+   * snapFacing: сразу развернуть лицом по маршруту (на старте сцены). При перебежке посреди боя —
+   * false: боец разворачивается плавно на бегу, без рывка.
+   */
+  followRoute({ points, jumpOver = [], endState = 'idle', moveState = 'run', snapFacing = true }) {
     const lengths = [];
     for (let i = 0; i < points.length - 1; i++) lengths.push(points[i].distanceTo(points[i + 1]));
     const total = lengths.reduce((a, b) => a + b, 0);
@@ -483,8 +569,10 @@ export class Soldier {
     };
 
     this.position.copy(points[0]);
-    _dir.subVectors(points[1], points[0]);
-    this.root.rotation.y = Math.atan2(_dir.x, _dir.z);
+    if (snapFacing) {
+      _dir.subVectors(points[1], points[0]);
+      this.root.rotation.y = Math.atan2(_dir.x, _dir.z);
+    }
     this.setState(moveState);
   }
 
@@ -701,8 +789,194 @@ export class Soldier {
     }
   }
 
-  /** Винтовка в двух руках: ствол каждый кадр доворачивается к левой кисти (см. GRIP_PIVOT). */
-  updateWeaponGrip(dt) {
+  /**
+   * Один раз при создании. В клипе стрельбы обе руки держат оружие — по нему находим:
+   * 1) центр кулака правой руки — туда ставится пистолетная рукоять (у каждой модели своя кисть);
+   * 2) как левая кисть лежит на цевье — положение и поворот относительно оружия;
+   * 3) позу пальцев, обхватывающих рукоять и цевьё.
+   */
+  measureGripPose() {
+    const action = this.actions.shoot;
+    const duration = action.getClip().duration;
+    const SAMPLES = 6;
+    action.reset().play().setEffectiveWeight(1);
+    const sampleAt = (i) => {
+      action.time = ((i + 0.5) / SAMPLES) * duration;
+      this.mixer.update(0);
+      this.root.updateMatrixWorld(true);
+    };
+    const bone = (side, name) => this.root.getObjectByName(`mixamorig${side}Hand${name}`);
+    const pos = (b, frame) => frame.worldToLocal(b.getWorldPosition(new THREE.Vector3()));
+
+    // 1. Кулак: от запястья к костяшкам среднего пальца, затем вглубь, куда загибаются пальцы
+    const m1 = bone('Right', 'Middle1');
+    const m3 = bone('Right', 'Middle3');
+    if (m1 && m3) {
+      const sum = new THREE.Vector3();
+      for (let i = 0; i < SAMPLES; i++) {
+        sampleAt(i);
+        const knuckle = pos(m1, this.rightHand);
+        const length = knuckle.length();
+        const along = knuckle.clone().divideScalar(length);
+        const curl = pos(m3, this.rightHand).sub(knuckle);
+        curl.addScaledVector(along, -curl.dot(along)).normalize();
+        sum.add(knuckle.multiplyScalar(0.95).addScaledVector(curl, 0.32 * length));
+      }
+      this.fistCenter.copy(sum.divideScalar(SAMPLES));
+    }
+
+    // 2. Левая кисть относительно оружия, когда ствол довёрнут к ней так же, как в updateWeaponGrip
+    const palmNames = ['Index1', 'Middle1', 'Ring1', 'Pinky1'];
+    const palmBones = palmNames.map((n) => bone('Left', n));
+    if (this.leftArm && this.leftHand && palmBones.every(Boolean) && this.palmNormal('Left', new THREE.Vector3())) {
+      const wrist = new THREE.Vector3();
+      const palm = new THREE.Vector3();
+      const normal = new THREE.Vector3();
+      const quat = new THREE.Quaternion(0, 0, 0, 0);
+      const q = new THREE.Quaternion();
+      for (let i = 0; i < SAMPLES; i++) {
+        sampleAt(i);
+        this.gripTarget(this.gripQuat);
+        this.weapon.quaternion.copy(this.gripQuat);
+        this.updateWeaponBasePos();
+        this.weapon.position.copy(this.weaponBasePos);
+        this.weapon.updateMatrixWorld(true);
+
+        const w = pos(this.leftHand, this.weapon);
+        const p = palmBones.reduce((s, b) => s.add(pos(b, this.weapon)), w.clone()).divideScalar(5);
+        wrist.add(w);
+        palm.add(p);
+        normal.add(this.palmNormal('Left', new THREE.Vector3()).applyQuaternion(this.weapon.getWorldQuaternion(q).invert()));
+        this.weapon.getWorldQuaternion(q).invert().multiply(this.leftHand.getWorldQuaternion(new THREE.Quaternion()));
+        if (quat.dot(q) < 0) q.set(-q.x, -q.y, -q.z, -q.w);
+        quat.set(quat.x + q.x, quat.y + q.y, quat.z + q.z, quat.w + q.w);
+      }
+      wrist.divideScalar(SAMPLES);
+      palm.divideScalar(SAMPLES);
+      normal.normalize();
+      quat.normalize();
+
+      // Ладонь прижимаем к цевью: в клипе кисть под другую винтовку и висит в паре сантиметров от неё
+      const { handguard, scale } = this.weaponSpec;
+      const side = new THREE.Vector3(0, normal.y, normal.z);
+      if (side.lengthSq() < 1e-6) side.set(0, 1, 0);
+      side.normalize();
+      const contact = new THREE.Vector3(THREE.MathUtils.clamp(palm.x, handguard.x[0], handguard.x[1]), handguard.y, 0);
+      contact.addScaledVector(side, -(handguard.r + PALM_HALF_THICKNESS / scale));
+      this.support = { wrist: contact.sub(palm).add(wrist), quat };
+    }
+
+    // 3. Пальцы, обхватывающие оружие: поза из клипа стрельбы, но согнутые не меньше MIN_FINGER_CURL —
+    // у некоторых моделей в клипе пальцы почти прямые, и ладонь лежала на цевье плоско
+    sampleAt(0);
+    for (const side of ['Left', 'Right']) {
+      const hand = side === 'Left' ? this.leftHand : this.rightHand;
+      const normal = this.palmNormal(side, new THREE.Vector3());
+      if (!hand || !normal) continue;
+      for (const finger of FINGERS) {
+        if (finger === 'Thumb' || (side === 'Right' && finger === TRIGGER_FINGER)) continue;
+        const chain = [hand, ...[1, 2, 3, 4].map((j) => bone(side, `${finger}${j}`))];
+        if (!chain[1] || !chain[2]) continue;
+        // Все суставы пальца гнутся вокруг одной оси — поперёк ладони. Брать ось от текущего сегмента
+        // нельзя: после двух согнутых суставов кончик уже смотрит вдоль нормали ладони, и ось вырождается
+        const along = chain[1].getWorldPosition(new THREE.Vector3()).sub(hand.getWorldPosition(new THREE.Vector3()));
+        const axis = along.cross(normal).normalize(); // поворот вокруг неё на +угол — к ладони
+        for (let j = 1; j <= 3 && chain[j + 1]; j++) {
+          const p0 = chain[j - 1].getWorldPosition(new THREE.Vector3());
+          const p1 = chain[j].getWorldPosition(new THREE.Vector3());
+          const p2 = chain[j + 1].getWorldPosition(new THREE.Vector3());
+          const a = p1.clone().sub(p0).normalize();
+          const b = p2.sub(p1).normalize();
+          const bend = Math.atan2(a.clone().cross(b).dot(axis), a.dot(b)); // > 0 — согнут к ладони
+          const need = MIN_FINGER_CURL[j - 1] - bend;
+          if (need > 0) rotateBoneWorld(chain[j], new THREE.Quaternion().setFromAxisAngle(axis, need));
+        }
+      }
+    }
+    if (this.support) this.wrapSupportFingers(bone);
+    for (const f of this.gripFingers) f.quat.copy(f.bone.quaternion);
+
+    action.stop();
+    this.gripQuat.copy(WEAPON_BASIS);
+    this.updateWeaponBasePos();
+  }
+
+  /**
+   * Ставит левую кисть на цевьё, как в бою (applySupportHand), и догибает пальцы, пока кончики не лягут
+   * на оружие: у крупной кисти на тонком цевье иначе висят в паре сантиметров от него, а у мелкой
+   * на толстом — утопают в нём (тогда разгибает).
+   */
+  wrapSupportFingers(bone) {
+    const { handguard, scale } = this.weaponSpec;
+    const hand = this.leftHand;
+    const savedPos = hand.position.clone();
+    const savedQuat = hand.quaternion.clone();
+
+    this.gripTarget(this.gripQuat);
+    this.weapon.quaternion.copy(this.gripQuat);
+    this.updateWeaponBasePos();
+    this.weapon.position.copy(this.weaponBasePos);
+    this.weapon.updateMatrixWorld(true);
+    const target = this.support.wrist.clone().applyMatrix4(this.weapon.matrixWorld);
+    hand.position.copy(hand.parent.worldToLocal(target));
+    const handQuat = this.weapon.getWorldQuaternion(new THREE.Quaternion()).multiply(this.support.quat);
+    hand.quaternion.copy(hand.parent.getWorldQuaternion(new THREE.Quaternion()).invert().multiply(handQuat));
+    hand.updateMatrixWorld(true);
+
+    const normal = this.palmNormal('Left', new THREE.Vector3());
+    const p = new THREE.Vector3();
+    // От кожи пальца до поверхности цевья, в единицах модели оружия
+    const gap = (b) => {
+      this.weapon.worldToLocal(b.getWorldPosition(p));
+      return Math.hypot(p.y - handguard.y, p.z) - handguard.r - FINGER_HALF_THICKNESS / scale;
+    };
+    for (const finger of FINGERS) {
+      if (finger === 'Thumb') continue;
+      const chain = [1, 2, 3, 4].map((j) => bone('Left', `${finger}${j}`));
+      if (!chain.every(Boolean)) continue;
+      const axis = chain[0].getWorldPosition(new THREE.Vector3()).sub(hand.getWorldPosition(p)).cross(normal).normalize();
+      // Висят над цевьём — догибаем, пока кончик не ляжет; утонули в нём — разгибаем
+      const dir = Math.sign(gap(chain[3]));
+      const step = new THREE.Quaternion().setFromAxisAngle(axis, dir * WRAP_STEP);
+      for (let added = 0; added < MAX_WRAP; added += WRAP_STEP) {
+        const tip = gap(chain[3]);
+        if (dir > 0 ? tip <= 0 || Math.min(gap(chain[1]), gap(chain[2])) <= 0 : tip >= 0) break;
+        for (let j = 0; j < 3; j++) rotateBoneWorld(chain[j], step);
+      }
+    }
+
+    hand.position.copy(savedPos);
+    hand.quaternion.copy(savedQuat);
+  }
+
+  /**
+   * Нормаль ладони в мире (из ладони наружу — туда, где лежит рукоять или цевьё): перпендикуляр к линии
+   * костяшек и к пясти, на ту сторону, куда отведён большой палец. null — у модели нет костей пальцев.
+   */
+  palmNormal(side, out) {
+    const hand = side === 'Left' ? this.leftHand : this.rightHand;
+    const get = (name) => this.root.getObjectByName(`mixamorig${side}Hand${name}`);
+    const [index, middle, pinky, thumb] = ['Index1', 'Middle1', 'Pinky1', 'Thumb2'].map(get);
+    if (!hand || !index || !middle || !pinky || !thumb) return null;
+    const wrist = hand.getWorldPosition(new THREE.Vector3());
+    const across = index.getWorldPosition(new THREE.Vector3()).sub(pinky.getWorldPosition(new THREE.Vector3()));
+    const along = middle.getWorldPosition(new THREE.Vector3()).sub(wrist);
+    out.crossVectors(across, along).normalize();
+    if (out.dot(thumb.getWorldPosition(new THREE.Vector3()).sub(wrist)) < 0) out.negate();
+    return out;
+  }
+
+  /** Положение винтовки в кисти: середина рукояти (spec.grip) — в центре кулака при любом повороте. */
+  updateWeaponBasePos() {
+    const { grip, scale } = this.weaponSpec;
+    this.weaponBasePos.copy(grip).multiplyScalar(-scale).applyQuaternion(this.gripQuat).add(this.fistCenter);
+  }
+
+  /**
+   * Куда повернуть винтовку в кисти: ствол к левой кисти клипа, если та держит цевьё;
+   * если левая кисть далеко (смерть, резкая реакция на попадание) — обычная посадка.
+   */
+  gripTarget(out) {
     let weight = 0;
     if (!this.dead && this.leftHand) {
       this.leftHand.getWorldPosition(_a);
@@ -717,15 +991,39 @@ export class Soldier {
         THREE.MathUtils.smoothstep(dist, d0, d1) *
         (1 - THREE.MathUtils.smoothstep(dist, d2, d3));
     }
-    // Левая кисть далеко от цевья (смерть, резкая реакция на попадание) — обычная посадка
-    _qTarget.copy(WEAPON_BASIS);
-    if (weight > 0) _qTarget.slerp(weaponBasis(_a, HAND_UP_HINT, _qDelta), weight);
+    out.copy(WEAPON_BASIS);
+    if (weight > 0) out.slerp(weaponBasis(_a, HAND_UP_HINT, _qDelta), weight);
+    return out;
+  }
+
+  /** Винтовка в двух руках: ствол каждый кадр доворачивается к левой кисти, рукоять — в кулаке. */
+  updateWeaponGrip(dt) {
+    this.gripTarget(_qTarget);
     this.gripQuat.slerp(_qTarget, dt > 0 ? 1 - Math.exp(-dt / GRIP_SMOOTH) : 1);
     this.weapon.quaternion.copy(this.gripQuat);
+    this.updateWeaponBasePos();
+  }
 
-    // Доворачиваем вокруг ладони: рукоять остаётся в правой руке
-    _qDelta.copy(this.gripQuat).multiply(WEAPON_BASIS_INV);
-    this.weaponBasePos.copy(this.weaponSpec.offset).sub(GRIP_PIVOT).applyQuaternion(_qDelta).add(GRIP_PIVOT);
+  /**
+   * Пальцы обеих рук обхватывают оружие, левая кисть лежит на цевье (IK плечо → локоть → кисть).
+   * Вызывается последним — после доводки прицела и отдачи, чтобы рука шла за винтовкой.
+   * При смерти рука плавно отпускает оружие.
+   */
+  applySupportHand() {
+    const w = 1 - (this.weights.death || 0);
+    if (w < 0.01) return;
+    for (const f of this.gripFingers) f.bone.quaternion.slerp(f.quat, w);
+    if (!this.support) return;
+
+    this.weapon.updateWorldMatrix(true, false);
+    _ikTarget.copy(this.support.wrist).applyMatrix4(this.weapon.matrixWorld);
+    solveTwoBoneIK(this.leftArm[0], this.leftArm[1], this.leftHand, _ikTarget, w);
+
+    // Кисть повёрнута относительно оружия так же, как в клипе стрельбы
+    this.weapon.getWorldQuaternion(_qTarget).multiply(this.support.quat);
+    this.leftHand.parent.getWorldQuaternion(_qParent);
+    _qHand.copy(_qParent).invert().multiply(_qTarget);
+    this.leftHand.quaternion.slerp(_qHand, w);
   }
 
   /** Куда смотрит ствол (_b) и куда должен смотреть (_c), оба в мировых координатах. */
@@ -827,10 +1125,12 @@ export class Soldier {
     this.updateJump(dt);
     this.updateTransform(dt);
 
-    // Порядок важен: винтовка ложится в руки → корпус доводит ствол на цель → поверх отдача
+    // Порядок важен: винтовка ложится в руки → корпус доводит ствол на цель → поверх отдача →
+    // левая рука догоняет цевьё
     this.updateWeaponGrip(dt);
     this.applyAimCorrection(dt);
     this.applyRecoil();
+    this.applySupportHand();
 
     if (this.pendingShot) {
       this.pendingShot = false;

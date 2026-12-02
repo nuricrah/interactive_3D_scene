@@ -6,6 +6,9 @@ import * as THREE from 'three';
 const FIXED_DT = 1 / 60;
 // Если кадр «подвис», не догоняем больше 5 шагов за раз — иначе зависнем ещё сильнее.
 const MAX_STEPS_PER_FRAME = 5;
+// Сквозь что человек проходит при поиске пути
+const PASSABLE = new Set(['floor', 'debris', 'soldier']);
+const NO_ROTATION = { x: 0, y: 0, z: 0, w: 1 };
 
 /**
  * Обёртка над миром Rapier.
@@ -27,13 +30,14 @@ export class Physics {
     // Что это за коллайдер — по его номеру (handle): { type: 'floor' | 'cover' | 'soldier' ..., owner }.
     // Так луч выстрела узнаёт, во что попал.
     this.info = new Map();
+    this.probeShapes = new Map(); // цилиндры для isAreaFree, по радиусу
   }
 
-  /** Неподвижный ящик-коллайдер (пол, стены, укрытие). half — половины размеров. */
-  addFixedBox(half, position, info = { type: 'static' }) {
-    const body = this.world.createRigidBody(
-      RAPIER.RigidBodyDesc.fixed().setTranslation(position.x, position.y, position.z),
-    );
+  /** Неподвижный ящик-коллайдер (пол, стены, укрытие). half — половины размеров, quat — опциональный поворот. */
+  addFixedBox(half, position, info = { type: 'static' }, quat = null) {
+    const desc = RAPIER.RigidBodyDesc.fixed().setTranslation(position.x, position.y, position.z);
+    if (quat) desc.setRotation(quat);
+    const body = this.world.createRigidBody(desc);
     const collider = this.world.createCollider(RAPIER.ColliderDesc.cuboid(half.x, half.y, half.z), body);
     this.info.set(collider.handle, info);
     return body;
@@ -141,6 +145,30 @@ export class Physics {
       this.linked = this.linked.filter((i) => i !== item);
     }
     body.setBodyType(RAPIER.RigidBodyType.Fixed, false);
+  }
+
+  /**
+   * Помещается ли тут человек: вертикальный цилиндр радиуса radius (от 0.1 до 1.1 м над полом)
+   * ни с чем не пересекается. Пол, осколки и хитбоксы солдат не мешают — сквозь них можно пройти.
+   */
+  isAreaFree(x, z, radius) {
+    let shape = this.probeShapes.get(radius);
+    if (!shape) {
+      shape = new RAPIER.Cylinder(0.5, radius);
+      this.probeShapes.set(radius, shape);
+    }
+    const blocks = (collider) => !PASSABLE.has(this.info.get(collider.handle)?.type);
+    const hit = this.world.intersectionWithShape(
+      { x, y: 0.6, z },
+      NO_ROTATION,
+      shape,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      blocks,
+    );
+    return !hit;
   }
 
   /** Удаляет тело (вместе с его коллайдерами) из мира. Меш из сцены убирает вызывающий код. */

@@ -113,6 +113,7 @@ function makeWaterTexture() {
  */
 export function createBridge(scene, physics) {
   const group = new THREE.Group();
+  const bodies = [];
   scene.add(group);
 
   // Общие материалы
@@ -155,10 +156,12 @@ export function createBridge(scene, physics) {
   });
 
   // Физический пол моста — толстая плита, верх ровно на y = 0 (как в исходной сцене)
-  physics.addFixedBox(
-    { x: DECK_LENGTH / 2 + 12, y: 0.5, z: DECK_WIDTH / 2 },
-    { x: 0, y: -0.5, z: CENTER_Z },
-    { type: 'floor' },
+  bodies.push(
+    physics.addFixedBox(
+      { x: DECK_LENGTH / 2 + 12, y: 0.5, z: DECK_WIDTH / 2 },
+      { x: 0, y: -0.5, z: CENTER_Z },
+      { type: 'floor' },
+    ),
   );
 
   // Продольные стальные балки и поперечные рёбра под плитой
@@ -178,10 +181,12 @@ export function createBridge(scene, physics) {
       receive: true,
     });
     // Низкие физические бордюры: большинство досок остаётся на мосту, часть может перелететь в реку
-    physics.addFixedBox(
-      { x: DECK_LENGTH / 2, y: CURB_HEIGHT / 2, z: CURB_WIDTH / 2 },
-      { x: 0, y: CURB_HEIGHT / 2, z: CENTER_Z + dz },
-      { type: 'floor' },
+    bodies.push(
+      physics.addFixedBox(
+        { x: DECK_LENGTH / 2, y: CURB_HEIGHT / 2, z: CURB_WIDTH / 2 },
+        { x: 0, y: CURB_HEIGHT / 2, z: CENTER_Z + dz },
+        { type: 'floor' },
+      ),
     );
   }
 
@@ -372,6 +377,20 @@ export function createBridge(scene, physics) {
       // Течение реки (перпендикулярно мосту, вдоль оси Z)
       waterTex.offset.y -= dt * 0.08;
       waterTex.offset.x += dt * 0.015;
+    },
+    dispose() {
+      for (const b of bodies) physics.removeBody(b);
+      const geoms = new Set();
+      const mats = new Set();
+      group.traverse((o) => {
+        if (o.geometry) geoms.add(o.geometry);
+        if (o.material) mats.add(o.material);
+      });
+      group.removeFromParent();
+      for (const g of geoms) g.dispose();
+      for (const m of mats) m.dispose();
+      roadTex.dispose();
+      waterTex.dispose();
     },
   };
 }

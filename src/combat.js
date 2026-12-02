@@ -17,6 +17,9 @@ const HEAD_TO_TOP = 0.24; // макушка шлема на 0.24 м выше к�
 // Целимся не в центр, а на 0.50 м ниже макушки (центр груди). Стоящего за укрытием так видно
 // над краем (1.28 м > 1.2 м), а присевшего — нет (0.66 м → луч бьёт в середину ящика).
 const AIM_BELOW_TOP = 0.5;
+// Но если грудь всё-таки закрыта краем укрытия, а плечи или голова видны — целимся в то, что видно
+// (на арене иначе линия огня шла в 5 см над краем ящика, и половина пуль уходила в ящик).
+const AIM_FALLBACKS = [0.34, 0.2]; // м ниже макушки: плечи, голова
 
 export const HIT_LABELS = {
   soldier: 'солдат',
@@ -168,9 +171,23 @@ export class Combat {
       unit.aimY = null;
       return;
     }
-    const desired = this.units.get(target).top - AIM_BELOW_TOP;
+    const desired = this.desiredAimY(shooter, unit, target);
     if (unit.aimY === null) unit.aimY = desired;
     else unit.aimY += (desired - unit.aimY) * (1 - Math.exp(-dt / shooter.aimLag));
+  }
+
+  /** Высота прицела: грудь; если её закрывает укрытие — видимая над ним часть; спрятался целиком — грудь. */
+  desiredAimY(shooter, unit, target) {
+    const top = this.units.get(target).top;
+    shooter.muzzle.getWorldPosition(_origin);
+    for (const below of [AIM_BELOW_TOP, ...AIM_FALLBACKS]) {
+      _aim.set(target.position.x, top - below, target.position.z);
+      _dir.subVectors(_aim, _origin);
+      const distance = _dir.length();
+      const hit = this.physics.castRay(_origin, _dir.divideScalar(distance), distance + 0.5, unit.body);
+      if (hit?.info.owner === target) return top - below;
+    }
+    return top - AIM_BELOW_TOP; // пули уходят в укрытие — его можно разбить
   }
 
   fire(shooter) {

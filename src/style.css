@@ -41,6 +41,11 @@ canvas {
   background: rgba(40, 48, 56, 0.9);
 }
 
+#ui button.active {
+  background: rgba(58, 130, 196, 0.85);
+  border-color: rgba(180, 225, 255, 0.85);
+}
+
 /* Подсказка по управлению внизу экрана; клики проходят сквозь неё */
 #hint {
   position: fixed;

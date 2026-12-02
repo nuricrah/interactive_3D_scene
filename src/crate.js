@@ -3,6 +3,7 @@ import * as THREE from 'three';
 // ---------- Размеры ящика ----------
 // x — глубина (вдоль линии огня), y — высота, z — ширина. Высота 1.2 м — под реалистичного бойца на колене.
 const SIZE = new THREE.Vector3(0.9, 1.2, 1.5);
+export const CRATE_SIZE = SIZE; // нужен поиску укрытия: где у ящика стенка
 const PLANK = 0.06; // толщина досок стенок, крышки и дна
 const POST = 0.09; // угловые брусья
 const GAP = 0.004; // зазор между кусками: куски не должны пересекаться в момент разлёта
@@ -32,22 +33,26 @@ const _spin = new THREE.Vector3();
  * а каждая доска становится отдельным физическим телом и разлетается от точки попадания.
  */
 export class Crate {
-  constructor(scene, physics, position) {
+  constructor(scene, physics, position, { rotationY = 0, hitsToBreak = HITS_TO_BREAK } = {}) {
     this.scene = scene;
     this.physics = physics;
     this.position = position.clone(); // центр дна ящика
+    this.rotationY = rotationY;
+    this.hitsToBreak = hitsToBreak;
     this.onBreak = null; // (center, hitPoint) => {} — для эффекта пыли
 
     this.group = new THREE.Group();
     this.group.position.copy(this.position);
+    this.group.rotation.y = this.rotationY;
     scene.add(this.group);
 
-    const geometry = new THREE.BoxGeometry(1, 1, 1); // одна геометрия на все куски, размер — через scale
+    this.geometry = new THREE.BoxGeometry(1, 1, 1); // одна геометрия на все куски, размер — через scale
     const woodMaterials = WOOD_COLORS.map((color) => new THREE.MeshStandardMaterial({ color, roughness: 0.9 }));
     const postMaterial = new THREE.MeshStandardMaterial({ color: POST_COLOR, roughness: 0.9 });
+    this.materials = [...woodMaterials, postMaterial];
 
     this.pieces = buildLayout().map(({ center, size, post }, i) => {
-      const mesh = new THREE.Mesh(geometry, post ? postMaterial : woodMaterials[i % woodMaterials.length]);
+      const mesh = new THREE.Mesh(this.geometry, post ? postMaterial : woodMaterials[i % woodMaterials.length]);
       mesh.scale.copy(size);
       mesh.castShadow = true;
       mesh.receiveShadow = true;
@@ -77,13 +82,28 @@ export class Crate {
 
     // Целый ящик — один коллайдер: проще и дешевле, чем 48 досок
     const center = this.position.clone().setY(this.position.y + SIZE.y / 2);
-    this.body = this.physics.addFixedBox(SIZE.clone().multiplyScalar(0.5), center, { type: 'cover', owner: this });
+    const quat = this.rotationY ? new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), this.rotationY) : null;
+    this.body = this.physics.addFixedBox(SIZE.clone().multiplyScalar(0.5), center, { type: 'cover', owner: this }, quat);
 
-    this.hitsLeft = HITS_TO_BREAK;
+    this.hitsLeft = this.hitsToBreak;
     this.broken = false;
     this.brokenTime = 0;
     this.shake = 0;
     this.group.position.copy(this.position);
+    this.group.rotation.y = this.rotationY;
+  }
+
+  /** Полностью удалить ящик и все его физические тела из сцены (при смене сценария). */
+  dispose() {
+    for (const piece of this.pieces) {
+      if (piece.body) this.physics.removeBody(piece.body);
+      piece.mesh.removeFromParent();
+    }
+    if (this.body) this.physics.removeBody(this.body);
+    this.body = null;
+    this.group.removeFromParent();
+    this.geometry.dispose();
+    for (const m of this.materials) m.dispose();
   }
 
   /** Попадание пули: point — куда попали, dir — направление полёта пули. */
@@ -176,7 +196,7 @@ export class Crate {
 
   /** Для HUD: сколько ещё попаданий выдержит. */
   get status() {
-    return this.broken ? 'разрушено' : `${this.hitsLeft}/${HITS_TO_BREAK}`;
+    return this.broken ? 'разрушено' : `${this.hitsLeft}/${this.hitsToBreak}`;
   }
 }
 
