@@ -1,9 +1,9 @@
 import * as THREE from 'three';
+import { createRandom } from './random.js';
 
 // ---------- Настройки стрельбы ----------
+// Урон, разброс и скорость прицеливания у каждого солдата свои — см. опции Soldier в main.js
 const MAX_RANGE = 60; // м — дальше пуля «улетает»
-const SPREAD = THREE.MathUtils.degToRad(1); // разброс: пули ложатся в конус ±1°
-const DAMAGE = 20; // 5 попаданий — и солдат убит
 // Настоящая пуля летит ~700 м/с — трассер было бы не разглядеть. 60 м/с — видно, но быстро.
 const TRACER_SPEED = 60;
 const TRACER_LENGTH = 1.2;
@@ -54,13 +54,13 @@ function makeGlowTexture() {
 }
 
 /** Слегка отклоняет направление dir в случайную сторону, не больше чем на maxAngle. */
-function applySpread(dir, maxAngle) {
+function applySpread(dir, maxAngle, random) {
   _u.set(0, 1, 0);
   if (Math.abs(dir.y) > 0.9) _u.set(1, 0, 0);
   _u.cross(dir).normalize(); // перпендикуляр к dir
   _w.crossVectors(dir, _u); // второй перпендикуляр
-  const angle = Math.random() * Math.PI * 2;
-  const radius = Math.sqrt(Math.random()) * Math.tan(maxAngle); // равномерно по кругу
+  const angle = random() * Math.PI * 2;
+  const radius = Math.sqrt(random()) * Math.tan(maxAngle); // равномерно по кругу
   dir.addScaledVector(_u, Math.cos(angle) * radius).addScaledVector(_w, Math.sin(angle) * radius).normalize();
 }
 
@@ -131,22 +131,53 @@ export class Combat {
     const light = new THREE.PointLight(0xffaa55, 0, 6, 2);
     this.scene.add(light);
 
-    this.units.set(soldier, { body, collider, flash, light, flashLife: 0, top: 1.7, enabled: true });
+    // У каждого стрелка свой генератор случайностей с постоянным зерном (seed = номер солдата):
+    // разброс его пуль после Reset повторяется точь-в-точь, и бой идёт так же, как в первый раз.
+    const seed = 1000 + this.units.size;
+    this.units.set(soldier, {
+      body,
+      collider,
+      flash,
+      light,
+      flashLife: 0,
+      top: 1.7,
+      enabled: true,
+      aimY: null, // высота, на которую сейчас смотрит прицел (догоняет цель с задержкой)
+      seed,
+      random: createRandom(seed),
+    });
     soldier.onFire = (shooter) => this.fire(shooter);
   }
 
-  /** Куда целиться: в солдата — на уровне груди/плеч, в точку — в саму точку. */
-  aimPoint(target) {
+  /** Куда целиться: в солдата — на уровне груди/плеч (с задержкой прицела), в точку — в саму точку. */
+  aimPoint(shooter) {
+    const target = shooter.target;
     if (target.isVector3) return _aim.copy(target);
-    const unit = this.units.get(target);
-    return _aim.set(target.position.x, unit.top - AIM_BELOW_TOP, target.position.z);
+    const aimY = this.units.get(shooter).aimY ?? this.units.get(target).top - AIM_BELOW_TOP;
+    return _aim.set(target.position.x, aimY, target.position.z);
+  }
+
+  /**
+   * Прицел не прыгает мгновенно: если цель выглянула из-за укрытия, стрелок доводит ствол вверх
+   * за ~aimLag секунд. Первые пули после того, как противник встал, ещё уходят в укрытие —
+   * у того, кто выглядывает, есть доля секунды, как в жизни.
+   */
+  updateAim(shooter, unit, dt) {
+    const target = shooter.target;
+    if (!target || target.isVector3) {
+      unit.aimY = null;
+      return;
+    }
+    const desired = this.units.get(target).top - AIM_BELOW_TOP;
+    if (unit.aimY === null) unit.aimY = desired;
+    else unit.aimY += (desired - unit.aimY) * (1 - Math.exp(-dt / shooter.aimLag));
   }
 
   fire(shooter) {
     const unit = this.units.get(shooter);
     shooter.muzzle.getWorldPosition(_origin);
-    _dir.subVectors(this.aimPoint(shooter.target), _origin).normalize();
-    applySpread(_dir, SPREAD);
+    _dir.subVectors(this.aimPoint(shooter), _origin).normalize();
+    applySpread(_dir, shooter.spread, unit.random);
 
     // Один луч — и мы знаем, во что попала пуля. Свой хитбокс стрелок не задевает.
     const hit = this.physics.castRay(_origin, _dir, MAX_RANGE, unit.body);
@@ -181,7 +212,7 @@ export class Combat {
     const type = hit ? hit.info.type : 'miss';
     const victim = type === 'soldier' ? hit.info.owner : null;
     if (hit) this.spawnPuff(_u.copy(hit.point).addScaledVector(dir, -(PUFF_PULLBACK[type] ?? 0.05)), type);
-    if (victim) victim.takeDamage(DAMAGE);
+    if (victim) victim.takeDamage(shooter.damage);
     if (type === 'cover') hit.info.owner?.takeHit(hit.point, dir); // ящик считает попадания сам
     this.onShot?.({ shooter, type, victim, point: hit?.point ?? null });
   }
@@ -214,8 +245,9 @@ export class Combat {
   }
 
   update(dt) {
+    for (const [soldier, unit] of this.units) this.syncHitbox(soldier, unit);
     for (const [soldier, unit] of this.units) {
-      this.syncHitbox(soldier, unit);
+      this.updateAim(soldier, unit, dt); // после хитбоксов: прицел смотрит на свежую высоту цели
       unit.flashLife = Math.max(0, unit.flashLife - dt);
       const k = unit.flashLife / FLASH_TIME; // 1 → 0
       unit.flash.visible = k > 0;
@@ -246,16 +278,27 @@ export class Combat {
     }
   }
 
-  /** Для Reset: убрать летящие пули и эффекты (их попадания уже не засчитаются). */
+  /**
+   * Для Reset: убрать летящие пули (их попадания уже не засчитаются) и эффекты,
+   * сбросить прицелы и «перемотать» генераторы случайностей к началу — бой повторится.
+   */
   reset() {
     for (const t of this.tracers) {
       t.active = false;
+      t.onArrive = null;
       t.mesh.visible = false;
     }
     for (const p of this.puffs) {
       p.life = 0;
       p.sprite.visible = false;
     }
-    for (const unit of this.units.values()) unit.flashLife = 0;
+    this.nextPuff = 0;
+    for (const unit of this.units.values()) {
+      unit.flashLife = 0;
+      unit.flash.visible = false;
+      unit.light.intensity = 0;
+      unit.aimY = null;
+      unit.random = createRandom(unit.seed);
+    }
   }
 }

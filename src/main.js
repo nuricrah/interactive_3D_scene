@@ -5,6 +5,7 @@ import { Physics } from './physics.js';
 import { Soldier, loadSoldierModel } from './soldier.js';
 import { Combat, HIT_LABELS } from './combat.js';
 import { Crate } from './crate.js';
+import { Scenario } from './scenario.js';
 import './style.css';
 
 // ---------- Загрузка: физика (WebAssembly) и модели — параллельно ----------
@@ -123,18 +124,34 @@ const soldierRoute = {
   jumpOver: [{ position: obstacle.position, height: OBSTACLE_SIZE.y }],
   endState: 'shoot',
 };
-const soldier = new Soldier(soldierGltf, { name: 'Солдат', weapon: 'AK', route: soldierRoute });
+// Баланс: атакующий меткий и опасный, но прицел за выглянувшим противником доводит с задержкой.
+// Противник стреляет наспех (разброс больше, урон меньше) — сценарий заканчивается победой
+// атакующего, но так, чтобы ящик успел разлететься, а оба солдата получили попадания.
+const soldier = new Soldier(soldierGltf, {
+  name: 'Солдат',
+  weapon: 'AK',
+  route: soldierRoute,
+  damage: 15, // 7 попаданий — противник убит
+  spreadDeg: 1,
+  aimLag: 0.35,
+});
 const enemy = new Soldier(enemyGltf, {
   name: 'Противник',
   weapon: 'AK',
   position: new THREE.Vector3(4.85, 0, 4),
   facing: -Math.PI / 2,
   startState: 'duck', // прячется за ящиком, пока его не разнесут
+  damage: 6,
+  spreadDeg: 3,
+  aimLag: 0.15,
 });
 soldier.target = enemy;
 enemy.target = soldier;
 const soldiers = [soldier, enemy];
 for (const s of soldiers) scene.add(s.root);
+
+// Режиссёр: противник прячется, выглядывает и отстреливается; без ящика — стоит до конца
+const scenario = new Scenario({ attacker: soldier, defender: enemy, crate });
 
 // ---------- Стрельба и счётчик попаданий ----------
 const hudEl = document.getElementById('hud');
@@ -146,7 +163,38 @@ function renderHud() {
     .map(([type, label]) => `${label}: ${shotStats[type] ?? 0}`)
     .join(' · ');
   const health = [...soldiers.map((s) => `${s.name}: ${s.health} HP`), `Ящик: ${crate.status}`].join(' · ');
-  hudEl.innerHTML = `<b>Попадания</b> — ${counts}<br>${health}<br>${shotLog.join('<br>')}`;
+  hudEl.innerHTML =
+    `<b>Противник:</b> ${scenario.status}<br>` +
+    `<b>Попадания</b> — ${counts}<br>${health}<br>${shotLog.join('<br>')}` +
+    (DEBUG ? `<div class="debug">${debugCounters()}</div>` : '');
+}
+
+// ---------- Отладка утечек: добавьте ?debug к адресу страницы ----------
+// Показывает всё, что могло бы накапливаться от перезапуска к перезапуску. Если после десятка Reset
+// числа те же, что после первого, — ничего не копится. ?debug=auto — сцена сама перезапускается
+// после каждого боя: можно оставить на несколько минут и посмотреть, растёт ли что-нибудь.
+const debugParam = new URLSearchParams(location.search).get('debug');
+const DEBUG = debugParam !== null;
+const AUTO_RESTART = debugParam === 'auto';
+let resetCount = 0;
+let frameMs = 0; // сколько миллисекунд процессора уходит на кадр (логика + отрисовка), сглажено
+
+function debugCounters() {
+  let objects = 0;
+  scene.traverse(() => objects++);
+  const heap = performance.memory ? `${(performance.memory.usedJSHeapSize / 1048576).toFixed(1)} МБ` : 'н/д';
+  return [
+    `перезапусков: ${resetCount}`,
+    `объектов в сцене: ${objects}`,
+    `тел в физике: ${physics.world.bodies.len()}`,
+    `коллайдеров: ${physics.world.colliders.len()}`,
+    `геометрий: ${renderer.info.memory.geometries}`,
+    `текстур: ${renderer.info.memory.textures}`,
+    `шейдеров: ${renderer.info.programs.length}`,
+    `вызовов отрисовки: ${renderer.info.render.calls}`,
+    `кадр: ${frameMs.toFixed(2)} мс`,
+    `память JS: ${heap}`,
+  ].join(' · ');
 }
 
 const combat = new Combat(scene, physics, {
@@ -181,6 +229,8 @@ renderer.domElement.addEventListener('pointerup', (e) => {
   // Кликнули по второму солдату — целимся в него, иначе — в точку на полу/укрытии
   soldier.target = hit.info.type === 'soldier' && hit.info.owner !== soldier ? hit.info.owner : hit.point;
   soldier.setState('shoot');
+  scenario.takeManualControl();
+  renderHud();
 });
 
 // ---------- Проверка анимаций клавишами 1–8 (действует на обоих солдат) ----------
@@ -205,25 +255,31 @@ window.addEventListener('keydown', (e) => {
   if (e.repeat) return; // зажатая клавиша не должна перезапускать анимацию каждый кадр
   const action = KEY_ACTIONS[e.code.replace('Numpad', 'Digit')]; // цифры и на основной клавиатуре, и на цифровом блоке
   if (!action) return;
-  if (action.global) action.global();
-  else soldiers.forEach(action.run);
+  if (action.global) return action.global();
+  scenario.takeManualControl(); // ручная проверка: режиссёр не перебивает команды до Reset
+  soldiers.forEach(action.run);
+  renderHud();
 });
 
-document.getElementById('keys-hint').textContent = Object.entries(KEY_ACTIONS)
-  .map(([code, { label }]) => `${code.replace('Digit', '')} — ${label}`)
-  .join(' · ');
+document.getElementById('keys-hint').textContent =
+  'Ручная проверка: ' +
+  Object.entries(KEY_ACTIONS)
+    .map(([code, { label }]) => `${code.replace('Digit', '')} — ${label}`)
+    .join(' · ');
 
 // ---------- Счётчик FPS (левый верхний угол; клик переключает FPS / мс / память) ----------
 const stats = new Stats();
 document.body.appendChild(stats.dom);
 
-// ---------- Reset ----------
+// ---------- Reset: всё как при первой загрузке ----------
 function resetScene() {
-  combat.reset();
+  resetCount++;
+  combat.reset(); // пули в полёте, эффекты, прицелы, генераторы случайностей
   crate.reset(); // осколки убираются, доски возвращаются на место, коллайдер — снова целый
   soldier.target = enemy;
   enemy.target = soldier;
-  for (const s of soldiers) s.reset();
+  for (const s of soldiers) s.reset(); // здоровье, позы, позиции, маршрут
+  scenario.reset(); // после солдат: режиссёр запоминает их здоровье
   for (const key in shotStats) delete shotStats[key];
   shotLog.length = 0;
   renderHud();
@@ -245,8 +301,25 @@ window.addEventListener('resize', () => {
 const timer = new THREE.Timer();
 timer.connect(document); // после возврата на вкладку dt не будет огромным
 
+let lastStatus = scenario.status;
+let debugTimer = 0; // счётчики отладки обновляем дважды в секунду, а не каждый кадр
+let doneTimer = 0; // ?debug=auto: сколько секунд бой уже окончен
+
 function update(dt) {
-  // Сюда позже добавится сценарий боя — все получают dt в секундах.
+  // Все получают dt в секундах. Порядок: решения → анимации и выстрелы → пули → обломки → физика.
+  scenario.update(dt);
+  if (scenario.status !== lastStatus) {
+    lastStatus = scenario.status;
+    renderHud();
+  }
+  if (DEBUG && (debugTimer += dt) > 0.5) {
+    debugTimer = 0;
+    renderHud();
+  }
+  if (AUTO_RESTART && scenario.phase === 'done' && (doneTimer += dt) > 2) {
+    doneTimer = 0;
+    resetScene();
+  }
   for (const s of soldiers) s.update(dt);
   combat.update(dt); // хитбоксы догоняют солдат, летят трассеры, гаснут вспышки
   crate.update(dt); // вздрагивание от попаданий, «заморозка» улёгшихся досок
@@ -257,13 +330,15 @@ renderer.setAnimationLoop((timestamp) => {
   timer.update(timestamp);
   const dt = Math.min(timer.getDelta(), 0.1); // страховка: шаг не больше 0.1 с
 
+  const start = performance.now();
   update(dt);
   controls.update(); // нужен каждый кадр из-за enableDamping
   renderer.render(scene, camera);
+  frameMs += (performance.now() - start - frameMs) * 0.05;
   stats.update();
 });
 
 loadingEl.remove(); // всё загружено — убираем экран загрузки
 
 // Только в режиме разработки: доступ к объектам сцены из консоли браузера для отладки
-if (import.meta.env.DEV) window.__debug = { renderer, scene, camera, controls, physics, soldiers, combat, crate, shotStats };
+if (import.meta.env.DEV) window.__debug = { renderer, scene, camera, controls, physics, soldiers, combat, crate, scenario, shotStats, update, debugCounters };

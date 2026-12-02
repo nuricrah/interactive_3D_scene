@@ -76,14 +76,29 @@ export class Soldier {
    *                 после Reset солдат бежит по точкам, перепрыгивает препятствия и в конце
    *                 переходит в endState ('idle' или 'shoot'),
    *                 name — имя для подписей («Солдат», «Противник»),
-   *                 startState — в каком состоянии стоит после Reset ('idle', 'duck'...)
+   *                 startState — в каком состоянии стоит после Reset ('idle', 'duck'...),
+   *                 damage — урон за попадание, spreadDeg — разброс пуль в градусах,
+   *                 aimLag — с какой задержкой (с) прицел догоняет цель, которая сдвинулась
    */
   constructor(
     gltf,
-    { weapon = 'AK', position = new THREE.Vector3(), facing = 0, route = null, name = 'Солдат', startState = 'idle' } = {},
+    {
+      weapon = 'AK',
+      position = new THREE.Vector3(),
+      facing = 0,
+      route = null,
+      name = 'Солдат',
+      startState = 'idle',
+      damage = 20,
+      spreadDeg = 1,
+      aimLag = 0.2,
+    } = {},
   ) {
     this.name = name;
     this.startState = startState;
+    this.damage = damage;
+    this.spread = THREE.MathUtils.degToRad(spreadDeg);
+    this.aimLag = aimLag;
     // SkeletonUtils.clone, а не .clone(): обычный clone ломает связь меша со скелетом,
     // и копия навсегда застывает в T-позе.
     this.root = SkeletonUtils.clone(gltf.scene);
@@ -159,6 +174,8 @@ export class Soldier {
     this.blendTime = BLEND_TIME;
     this.dead = false;
     this.health = MAX_HEALTH;
+    this.minHealth = 0; // > 0 — «сюжетная броня»: сценарий не даёт погибнуть раньше времени
+    this.holdFireTime = 0; // > 0 — пауза в стрельбе (сценарий: ждёт, пока осядет пыль)
     this.pendingShot = false;
     this.clock = 0; // время жизни солдата, с — для перезарядки реакции на попадание
     this.lastHitReactAt = -Infinity;
@@ -190,14 +207,15 @@ export class Soldier {
       // любая команда «оживляет» — удобно для проверки
       this.dead = false;
       this.health = MAX_HEALTH;
+      this.minHealth = 0;
     }
     this.fadeTo(state);
   }
 
-  /** Попадание пули: минус здоровье, реакция или смерть. */
+  /** Попадание пули: минус здоровье, реакция или смерть. Ниже minHealth здоровье не опускается. */
   takeDamage(amount) {
     if (this.dead) return;
-    this.health = Math.max(0, this.health - amount);
+    this.health = Math.max(this.minHealth, this.health - amount);
     if (this.health === 0) {
       this.die();
     } else if (this.clock - this.lastHitReactAt >= HIT_REACT_COOLDOWN) {
@@ -460,9 +478,15 @@ export class Soldier {
     if (!this.jumpPhase) this.turnTowards(_dir.subVectors(this.targetPosition(), this.position), dt);
   }
 
+  /** Не стрелять seconds секунд (остаётся в позе стрельбы и продолжает целиться). */
+  holdFire(seconds) {
+    this.holdFireTime = seconds;
+  }
+
   /** Стреляем, только если играет стрельба и ствол смотрит почти на цель. */
   canFire() {
     if (this.dead || this.current !== 'shoot' || this.weights.shoot < 0.5 || !this.target) return false;
+    if (this.holdFireTime > 0) return false;
     if (this.target.dead) return false;
     _dir.subVectors(this.targetPosition(), this.position);
     const diff = Math.atan2(_dir.x, _dir.z) - this.root.rotation.y;
@@ -471,6 +495,7 @@ export class Soldier {
 
   update(dt) {
     this.clock += dt;
+    this.holdFireTime = Math.max(0, this.holdFireTime - dt);
     this.updateAim(dt);
     this.updateWeights(dt);
     this.mixer.update(dt);

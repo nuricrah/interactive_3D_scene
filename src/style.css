@@ -75,6 +75,16 @@ canvas {
   pointer-events: none;
 }
 
+/* Счётчики отладки (?debug в адресе) */
+#hud .debug {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(255, 255, 255, 0.25);
+  color: #9fe0ff;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 11px;
+}
+
 /* Экран загрузки поверх всего; убирается из main.js, когда модели и физика готовы */
 #loading {
   position: fixed;
