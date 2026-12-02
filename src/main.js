@@ -53,20 +53,55 @@ scene.background = new THREE.Color(0x9bb7d4);
 scene.fog = new THREE.Fog(0x9bb7d4, 42, 130); // дальние берега и река плавно растворяются у горизонта
 
 // ---------- Камера и управление мышкой ----------
-// Единицы измерения — метры. Камера смотрит на мост сбоку и чуть сверху: видны и бойцы, и опоры с рекой.
-const CAMERA_START = new THREE.Vector3(-2.2, 6.2, 18.2);
-const CAMERA_TARGET = new THREE.Vector3(-2.0, 0.6, 4);
+// Единицы измерения — метры. Стартовых ракурсов два, выбираются по форме окна:
+//  • side — сбоку и чуть сверху: всё поле боя (x от −10 до 4.85) лежит поперёк кадра, видны опоры и река;
+//  • along — вдоль моста из-за спины солдата, для узких вертикальных экранов (телефон). Поперёк такой
+//    кадр вмещает всего несколько метров, а вдоль моста бег, барьер, ящик и противник идут снизу вверх.
+const CAMERA_VIEWS = {
+  side: { position: new THREE.Vector3(-2.2, 6.2, 18.2), target: new THREE.Vector3(-2.0, 0.6, 4), fov: 50 },
+  along: { position: new THREE.Vector3(-19, 10, 6.5), target: new THREE.Vector3(-1, 0.5, 4), fov: 55 },
+};
+const PORTRAIT_ASPECT = 1; // окно уже квадрата — смотрим вдоль моста
+// Сбоку поле боя целиком влезает в кадр 4:3. В окнах поуже (до квадрата) угол обзора шире ровно
+// настолько, чтобы по горизонтали было видно столько же, сколько в 4:3.
+const SIDE_HALF_WIDTH = Math.tan(THREE.MathUtils.degToRad(CAMERA_VIEWS.side.fov / 2)) * (4 / 3);
 
 const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.1, 240);
-camera.position.copy(CAMERA_START);
-
 const controls = new OrbitControls(camera, renderer.domElement);
-controls.target.copy(CAMERA_TARGET);
 controls.enableDamping = true; // плавная инерция при вращении
 controls.maxPolarAngle = Math.PI / 2 - 0.04; // не даём камере нырнуть под настил моста
 controls.minDistance = 3;
 controls.maxDistance = 42;
-controls.update();
+
+// Пока камеру не трогали, поворот телефона переключает ракурс; после — оставляем как есть до Reset
+let cameraMovedByUser = false;
+controls.addEventListener('start', () => {
+  cameraMovedByUser = true;
+});
+
+const viewFor = (aspect) => (aspect < PORTRAIT_ASPECT ? CAMERA_VIEWS.along : CAMERA_VIEWS.side);
+
+/** Пропорции и угол обзора под текущее окно. */
+function fitCamera() {
+  const aspect = window.innerWidth / window.innerHeight;
+  const view = viewFor(aspect);
+  const sideFov = 2 * THREE.MathUtils.radToDeg(Math.atan(SIDE_HALF_WIDTH / aspect));
+  camera.fov = view === CAMERA_VIEWS.side ? Math.max(view.fov, sideFov) : view.fov;
+  camera.aspect = aspect;
+  camera.updateProjectionMatrix();
+}
+
+/** Стартовый ракурс для текущей формы окна (при загрузке и по Reset). */
+function placeCamera() {
+  const view = viewFor(camera.aspect);
+  camera.position.copy(view.position);
+  controls.target.copy(view.target);
+  controls.update();
+  cameraMovedByUser = false;
+}
+
+fitCamera();
+placeCamera();
 
 // ---------- Свет ----------
 // Небо/земля: мягкая заливка, чтобы теневые стороны не были чёрными
@@ -305,9 +340,7 @@ function resetScene() {
   for (const key in shotStats) delete shotStats[key];
   shotLog.length = 0;
   renderHud();
-  camera.position.copy(CAMERA_START);
-  controls.target.copy(CAMERA_TARGET);
-  controls.update();
+  placeCamera();
 }
 
 document.getElementById('reset-btn').addEventListener('click', (e) => {
@@ -317,9 +350,9 @@ document.getElementById('reset-btn').addEventListener('click', (e) => {
 
 // ---------- Подстройка под размер окна ----------
 window.addEventListener('resize', () => {
-  camera.aspect = window.innerWidth / window.innerHeight;
-  camera.updateProjectionMatrix();
+  fitCamera();
   renderer.setSize(window.innerWidth, window.innerHeight);
+  if (!cameraMovedByUser) placeCamera(); // повернули телефон — берём ракурс под новую форму окна
 });
 
 // ---------- Главный цикл ----------
