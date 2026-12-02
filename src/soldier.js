@@ -6,6 +6,7 @@ import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
 const CLIPS = {
   idle: 'Idle',
   run: 'Run_Gun',
+  walk: 'Walk_Shoot', // шаг с оружием наизготовку
   shoot: 'Idle_Shoot',
   duck: 'Duck',
   hit: 'HitReact',
@@ -26,6 +27,10 @@ const SOLDIER_SCALE = 0.8;
 // уезжает назад на ≈0.42 м за ≈0.12 с, то есть ≈4.25 единиц модели в секунду.
 // Если двигать солдата вперёд ровно с этой скоростью, опорная стопа стоит на полу неподвижно.
 export const RUN_SPEED = 4.25 * SOLDIER_SCALE; // ≈3.4 м/с
+// Шаг измерен так же: ≈2.7 единиц модели в секунду. Анимацию замедляем до 0.8 — спокойный шаг;
+// скорость движения уменьшаем во столько же раз, поэтому ноги по-прежнему не скользят.
+const WALK_TIME_SCALE = 0.8;
+const WALK_SPEED = 2.7 * SOLDIER_SCALE * WALK_TIME_SCALE; // ≈1.7 м/с
 const TURN_SPEED = 10; // рад/с — как быстро солдат разворачивается по направлению бега
 
 // ---------- Прыжок ----------
@@ -149,6 +154,7 @@ export class Soldier {
         // «пропадает» из смеси, и на долю секунды проступает T-поза.
         action.clampWhenFinished = true;
       }
+      if (state === 'walk') action.timeScale = WALK_TIME_SCALE;
       this.actions[state] = action;
       this.weights[state] = 0;
     }
@@ -258,8 +264,11 @@ export class Soldier {
     this.fadeTo('death', { restart: true });
   }
 
-  /** Бежать по точкам маршрута, перепрыгивая препятствия jumpOver; в конце — endState. */
-  followRoute({ points, jumpOver = [], endState = 'idle' }) {
+  /**
+   * Двигаться по точкам маршрута, перепрыгивая препятствия jumpOver; в конце — endState.
+   * moveState — чем двигаться: 'run' (бег) или 'walk' (шаг).
+   */
+  followRoute({ points, jumpOver = [], endState = 'idle', moveState = 'run' }) {
     // Длина каждого отрезка и всего маршрута
     const lengths = [];
     for (let i = 0; i < points.length - 1; i++) lengths.push(points[i].distanceTo(points[i + 1]));
@@ -271,6 +280,7 @@ export class Soldier {
       traveled: 0, // сколько уже пробежал вдоль маршрута
       total,
       endState,
+      moveState,
       // Для каждого препятствия запоминаем, на каком расстоянии от старта оно стоит
       jumps: jumpOver.map((o) => ({ s: distanceAlong(points, lengths, o.position), height: o.height, done: false })),
     };
@@ -278,7 +288,7 @@ export class Soldier {
     this.position.copy(points[0]);
     _dir.subVectors(points[1], points[0]);
     this.root.rotation.y = Math.atan2(_dir.x, _dir.z); // сразу лицом по маршруту
-    this.setState('run');
+    this.setState(moveState);
   }
 
   // ---------- Внутренняя логика ----------
@@ -342,6 +352,7 @@ export class Soldier {
   /** С какой скоростью ноги в этом клипе «отталкивают» землю. */
   clipSpeed(state) {
     if (state === 'run') return RUN_SPEED;
+    if (state === 'walk') return WALK_SPEED;
     if (state === 'jumpStart' || state === 'jumpAir') return this.jumpCarrySpeed;
     // Приземлился и приседает (стопы на земле) — стоим. Сразу побежал дальше — сохраняем скорость.
     if (state === 'jumpLand') return this.jumpPhase === 'land' ? 0 : this.jumpCarrySpeed;
@@ -388,7 +399,7 @@ export class Soldier {
     // В воздухе солдат летит airTime секунд со скоростью speed и пролетает speed·airTime метров.
     // Отталкиваемся за половину этого расстояния — тогда вершина прыжка точно над препятствием.
     const next = route.jumps.find((j) => !j.done);
-    if (next && !this.jumpPhase && this.current === 'run') {
+    if (next && !this.jumpPhase && this.current === route.moveState) {
       const jumpHeight = next.height + JUMP_CLEARANCE;
       const takeoffDistance = (speed * jumpParams(jumpHeight).airTime) / 2;
       const toObstacle = next.s - route.traveled;
@@ -398,14 +409,15 @@ export class Soldier {
       }
     }
 
-    // Тормозим заранее: пока бег плавно переходит в Idle (BLEND_TIME), скорость линейно
-    // падает до нуля, и солдат успевает пробежать ещё RUN_SPEED·BLEND_TIME/2 метров.
+    // Тормозим заранее: пока бег (шаг) плавно переходит в Idle (BLEND_TIME), скорость линейно
+    // падает до нуля, и солдат успевает пройти ещё скорость·BLEND_TIME/2 метров.
     const remaining = route.total - route.traveled;
-    if (!this.jumpPhase && this.baseState === 'run' && remaining <= (RUN_SPEED * BLEND_TIME) / 2) {
+    const brakingDistance = (this.clipSpeed(route.moveState) * BLEND_TIME) / 2;
+    if (!this.jumpPhase && this.baseState === route.moveState && remaining <= brakingDistance) {
       this.setState(route.endState);
     }
-    // Добежал до конца — или затормозил в паре сантиметров от него
-    const stopped = this.baseState !== 'run' && speed < 0.01 && remaining < 0.5;
+    // Дошёл до конца — или затормозил в паре сантиметров от него
+    const stopped = this.baseState !== route.moveState && speed < 0.01 && remaining < 0.5;
     if (route.segment >= route.points.length - 1 || stopped) this.route = null;
   }
 

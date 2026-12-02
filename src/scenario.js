@@ -12,23 +12,30 @@ const ATTACKER_MIN_HEALTH = 1;
 // Ящик разлетелся — атакующий на секунду прекращает огонь (пыль, обломки), а противник
 // успевает встать и отстреливаться без укрытия. Иначе его иногда добивали за 0.4 с.
 const HOLD_FIRE_AFTER_BREAK = 0.8;
+// После победы атакующий выжидает секунду и проходит шагом через место, где стоял ящик:
+// коллизии там больше нет — это требование ТЗ, и так его видно глазами.
+const VICTORY_PAUSE = 1.0;
+const VICTORY_STEP_PAST_CRATE = 0.8; // м за центром ящика — не доходя до тела противника
 
 const STATUS = {
   waiting: 'прячется',
   hide: 'прячется',
   peek: 'выглядывает и стреляет',
   exposed: 'укрытия нет — отстреливается',
+  won: 'убит',
+  advance: 'убит — солдат проходит через место, где стоял ящик',
   done: 'бой окончен',
   manual: 'ручное управление (Reset — вернуть сценарий)',
 };
 
 /**
- * Режиссёр боя: решает, что делает обороняющийся. Атакующему решать нечего — он бежит по маршруту
+ * Режиссёр боя: решает, что делает обороняющийся, и ведёт финал. Атакующий бежит по маршруту
  * и в конце стреляет (это задано маршрутом). Обороняющийся — простой конечный автомат:
  *
  *   waiting ──(атакующий открыл огонь)──► hide ──(время вышло)──► peek ──(время вышло / ранили)──► hide …
  *      любое состояние ──(ящик разрушен)──► exposed (стоит и отстреливается до конца)
- *      любое состояние ──(кто-то убит)──► done
+ *      обороняющийся убит ──► won (пауза) ──► advance (атакующий идёт через место ящика) ──► done
+ *      атакующий убит (только в ручном режиме) ──► done
  */
 export class Scenario {
   constructor({ attacker, defender, crate, seed = 7 }) {
@@ -36,6 +43,7 @@ export class Scenario {
     this.defender = defender;
     this.crate = crate;
     this.seed = seed;
+    this.victoryPoint = crate.position.clone().setX(crate.position.x + VICTORY_STEP_PAST_CRATE);
     this.reset();
   }
 
@@ -66,8 +74,12 @@ export class Scenario {
     if (this.manual || this.phase === 'done') return;
     const d = this.defender;
 
-    if (d.dead || this.attacker.dead) {
+    if (this.attacker.dead) {
       this.phase = 'done';
+      return;
+    }
+    if (d.dead) {
+      this.updateVictory(dt);
       return;
     }
 
@@ -97,6 +109,22 @@ export class Scenario {
         this.timer -= dt;
         if (this.timer <= 0 || this.wasHit) this.hide(HIDE_TIME);
         break;
+    }
+  }
+
+  updateVictory(dt) {
+    const a = this.attacker;
+    if (this.phase !== 'won' && this.phase !== 'advance') {
+      this.phase = 'won'; // атакующий сам опускает оружие: цель мертва
+      this.timer = VICTORY_PAUSE;
+    } else if (this.phase === 'won') {
+      this.timer -= dt;
+      if (this.timer <= 0) {
+        this.phase = 'advance';
+        a.followRoute({ points: [a.position.clone(), this.victoryPoint], moveState: 'walk', endState: 'idle' });
+      }
+    } else if (!a.route && a.baseState === 'idle') {
+      this.phase = 'done'; // дошёл и остановился
     }
   }
 
