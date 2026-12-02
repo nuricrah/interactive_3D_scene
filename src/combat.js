@@ -12,10 +12,10 @@ const PUFF_TIME = 0.35; // сколько живёт облачко в мест�
 const POOL_SIZE = 24; // столько трассеров и облачков может быть на экране одновременно
 
 // ---------- Хитбокс солдата ----------
-const HITBOX_RADIUS = 0.3;
-const HEAD_TO_TOP = 0.5; // каска заканчивается на 0.5 м выше кости головы (измерено)
-// Целимся не в центр, а на 0.5 м ниже макушки (грудь/плечи). Стоящего за укрытием так видно
-// над краем, а присевшего — нет: луч упирается в укрытие.
+const HITBOX_RADIUS = 0.28;
+const HEAD_TO_TOP = 0.24; // макушка шлема на 0.24 м выше кости головы (реалистичные пропорции Mixamo)
+// Целимся не в центр, а на 0.50 м ниже макушки (центр груди). Стоящего за укрытием так видно
+// над краем (1.28 м > 1.2 м), а присевшего — нет (0.66 м → луч бьёт в середину ящика).
 const AIM_BELOW_TOP = 0.5;
 
 export const HIT_LABELS = {
@@ -248,6 +248,9 @@ export class Combat {
     for (const [soldier, unit] of this.units) this.syncHitbox(soldier, unit);
     for (const [soldier, unit] of this.units) {
       this.updateAim(soldier, unit, dt); // после хитбоксов: прицел смотрит на свежую высоту цели
+      // Солдат доворачивает корпус так, чтобы ствол смотрел туда же, куда полетит пуля
+      soldier.aimValid = !!soldier.target;
+      if (soldier.aimValid) soldier.aimPoint.copy(this.aimPoint(soldier));
       unit.flashLife = Math.max(0, unit.flashLife - dt);
       const k = unit.flashLife / FLASH_TIME; // 1 → 0
       unit.flash.visible = k > 0;

@@ -3,20 +3,17 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import Stats from 'three/addons/libs/stats.module.js';
 import WebGL from 'three/addons/capabilities/WebGL.js';
 import { Physics } from './physics.js';
-import { Soldier, loadSoldierModel } from './soldier.js';
+import { Soldier, loadSoldierModel, loadAnimations } from './soldier.js';
 import { Combat, HIT_LABELS } from './combat.js';
 import { Crate } from './crate.js';
 import { Scenario } from './scenario.js';
 import { createBridge } from './bridge.js';
 import './style.css';
 
-// ---------- Загрузка: физика (WebAssembly) и модели — параллельно ----------
-// BASE_URL — корень сайта; так пути к моделям не сломаются, если сайт окажется в подпапке.
-const MODELS_URL = `${import.meta.env.BASE_URL}models/characters/`;
+// ---------- Загрузка: физика (WebAssembly), модели солдат, оружие и анимации — параллельно ----------
+const MODELS_URL = `${import.meta.env.BASE_URL}models/`;
 const loadingEl = document.getElementById('loading');
 
-// three.js рисует только через WebGL 2. Без него (очень старый браузер, отключённое аппаратное
-// ускорение, удалённый рабочий стол) показываем понятное сообщение вместо вечной «Загрузки…».
 if (!WebGL.isWebGL2Available()) {
   loadingEl.textContent =
     'Браузер или видеокарта не поддерживают WebGL 2, поэтому 3D-сцена не запустится. ' +
@@ -24,15 +21,17 @@ if (!WebGL.isWebGL2Available()) {
   throw new Error('WebGL 2 недоступен');
 }
 
-let physics, soldierGltf, enemyGltf;
+let physics, soldierGltf, enemyGltf, m4Gltf, akGltf, animations;
 try {
-  [physics, soldierGltf, enemyGltf] = await Promise.all([
+  [physics, soldierGltf, enemyGltf, m4Gltf, akGltf, animations] = await Promise.all([
     Physics.create(),
-    loadSoldierModel(`${MODELS_URL}soldier.glb`),
-    loadSoldierModel(`${MODELS_URL}enemy.glb`),
+    loadSoldierModel(`${MODELS_URL}characters/soldier.glb`),
+    loadSoldierModel(`${MODELS_URL}characters/enemy.glb`),
+    loadSoldierModel(`${MODELS_URL}weapons/rifle_m4.glb`),
+    loadSoldierModel(`${MODELS_URL}weapons/rifle_ak.glb`),
+    loadAnimations(`${MODELS_URL}animations.json`),
   ]);
 } catch (err) {
-  // Без этого при ошибке (например, неверный путь к модели) была бы вечная «Загрузка…»
   loadingEl.textContent = `Не удалось загрузить сцену: ${err.message}`;
   throw err;
 }
@@ -183,7 +182,9 @@ const soldierRoute = {
 // атакующего, но так, чтобы ящик успел разлететься, а оба солдата получили попадания.
 const soldier = new Soldier(soldierGltf, {
   name: 'Солдат',
-  weapon: 'AK',
+  animations,
+  weaponGltf: m4Gltf,
+  weaponType: 'M4',
   route: soldierRoute,
   damage: 15, // 7 попаданий — противник убит
   spreadDeg: 1,
@@ -191,7 +192,9 @@ const soldier = new Soldier(soldierGltf, {
 });
 const enemy = new Soldier(enemyGltf, {
   name: 'Противник',
-  weapon: 'AK',
+  animations,
+  weaponGltf: akGltf,
+  weaponType: 'AK',
   position: new THREE.Vector3(4.85, 0, 4),
   facing: -Math.PI / 2,
   startState: 'duck', // прячется за ящиком, пока его не разнесут
