@@ -54,7 +54,24 @@ canvas {
   font-size: 13px;
   line-height: 1.5;
   text-align: center;
-  white-space: nowrap;
+  width: max-content;
+  max-width: calc(100vw - 16px); /* на узком экране подсказка переносится, а не вылезает за край */
+  pointer-events: none;
+}
+
+/* Счётчик попаданий: под FPS-счётчиком в левом верхнем углу */
+#hud {
+  position: fixed;
+  top: 56px;
+  left: 0;
+  z-index: 10;
+  max-width: min(520px, calc(100vw - 16px));
+  padding: 6px 10px;
+  border-radius: 0 6px 6px 0;
+  background: rgba(20, 24, 28, 0.6);
+  color: #fff;
+  font-size: 12px;
+  line-height: 1.5;
   pointer-events: none;
 }
 

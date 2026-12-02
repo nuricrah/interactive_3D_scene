@@ -3,6 +3,8 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import Stats from 'three/addons/libs/stats.module.js';
 import { Physics } from './physics.js';
 import { Soldier, loadSoldierModel } from './soldier.js';
+import { Combat, HIT_LABELS } from './combat.js';
+import { Crate } from './crate.js';
 import './style.css';
 
 // ---------- Загрузка: физика (WebAssembly) и модели — параллельно ----------
@@ -38,8 +40,9 @@ scene.fog = new THREE.Fog(0x9fb4c7, 30, 80); // дальний край пола
 
 // ---------- Камера и управление мышкой ----------
 // Единицы измерения — метры. Камера смотрит на точку чуть выше пола (уровень пояса солдата).
-const CAMERA_START = new THREE.Vector3(8, 6, 12);
-const CAMERA_TARGET = new THREE.Vector3(0, 1, 0);
+// Всё поле боя (от старта пробежки x = −10 до противника x = 4.85) влезает даже в окно 4:3
+const CAMERA_START = new THREE.Vector3(-2.5, 6.5, 17.5);
+const CAMERA_TARGET = new THREE.Vector3(-2.5, 0.8, 4);
 
 const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.1, 200);
 camera.position.copy(CAMERA_START);
@@ -83,7 +86,7 @@ scene.add(floor);
 
 // Физический пол — толстая плита (1 м), верх ровно на y = 0.
 // Тонкую плоскость быстрые мелкие осколки могли бы «проскочить» за один шаг.
-physics.addFixedBox({ x: 30, y: 0.5, z: 30 }, { x: 0, y: -0.5, z: 0 });
+physics.addFixedBox({ x: 30, y: 0.5, z: 30 }, { x: 0, y: -0.5, z: 0 }, { type: 'floor' });
 
 // Сетка 1×1 м — помогает оценивать размеры, когда начнём расставлять солдат
 const grid = new THREE.GridHelper(60, 60, 0x000000, 0x000000);
@@ -92,80 +95,118 @@ grid.material.opacity = 0.15;
 grid.position.y = 0.01; // чуть выше пола, чтобы линии не мерцали
 scene.add(grid);
 
-// Временный ящик 1×1×1 м: ориентир масштаба и проверка теней. Потом заменим на укрытие.
-const box = new THREE.Mesh(
-  new THREE.BoxGeometry(1, 1, 1),
-  new THREE.MeshStandardMaterial({ color: 0xa0743c }),
+// ---------- Укрытие: деревянный ящик, который разлетается на доски ----------
+// Высота 1.1 м подобрана по солдату: присевший (макушка 1.28 м) почти целиком за ним,
+// а стоящий стреляет поверх — ствол на высоте 1.21 м проходит над краем.
+// Ящик 0.9 м в глубину: от x = 2.35 до x = 3.25.
+const crate = new Crate(scene, physics, new THREE.Vector3(2.8, 0, 4));
+
+// ---------- Препятствие, через которое прыгает первый солдат ----------
+// Низкий барьер поперёк маршрута: 0.35 м в глубину (вдоль бега), 0.5 м в высоту, 2.2 м в ширину.
+const OBSTACLE_SIZE = new THREE.Vector3(0.35, 0.5, 2.2);
+const obstacle = new THREE.Mesh(
+  new THREE.BoxGeometry(OBSTACLE_SIZE.x, OBSTACLE_SIZE.y, OBSTACLE_SIZE.z),
+  new THREE.MeshStandardMaterial({ color: 0x8c7b55, roughness: 1 }),
 );
-box.position.set(0, 0.5, 0);
-box.castShadow = true;
-box.receiveShadow = true;
-scene.add(box);
-physics.addFixedBox({ x: 0.5, y: 0.5, z: 0.5 }, box.position); // пока неподвижный
-
-// ---------- Тест физики: кубики падают на пол ----------
-const CUBE_SIZE = 0.4;
-const cubeGeometry = new THREE.BoxGeometry(CUBE_SIZE, CUBE_SIZE, CUBE_SIZE); // одна геометрия на все кубики
-const cubeMaterials = [0xd9534f, 0xf0ad4e, 0x5cb85c, 0x5bc0de].map(
-  (color) => new THREE.MeshStandardMaterial({ color }), // и всего 4 материала — экономим память
-);
-const testCubes = []; // { mesh, body }
-
-function dropCubes(count = 12) {
-  for (let i = 0; i < count; i++) {
-    const mesh = new THREE.Mesh(cubeGeometry, cubeMaterials[i % cubeMaterials.length]);
-    mesh.castShadow = true;
-    mesh.receiveShadow = true;
-
-    // Каждый следующий кубик на 0.6 м выше предыдущего: при появлении они не должны
-    // пересекаться, иначе физика расталкивает их со взрывом.
-    mesh.position.set(
-      THREE.MathUtils.randFloatSpread(2.5),
-      3 + i * 0.6,
-      THREE.MathUtils.randFloatSpread(2.5),
-    );
-    mesh.rotation.set(Math.random() * Math.PI, Math.random() * Math.PI, Math.random() * Math.PI);
-    scene.add(mesh);
-
-    const half = CUBE_SIZE / 2;
-    const body = physics.addDynamicBox(mesh, { x: half, y: half, z: half });
-    testCubes.push({ mesh, body });
-  }
-}
-
-function clearCubes() {
-  for (const { mesh, body } of testCubes) {
-    physics.removeBody(body);
-    scene.remove(mesh);
-  }
-  testCubes.length = 0;
-}
-
-document.getElementById('drop-btn').addEventListener('click', () => dropCubes());
+obstacle.position.set(-5, OBSTACLE_SIZE.y / 2, 4);
+obstacle.castShadow = true;
+obstacle.receiveShadow = true;
+scene.add(obstacle);
+physics.addFixedBox(OBSTACLE_SIZE.clone().multiplyScalar(0.5), obstacle.position, { type: 'obstacle' });
 
 // ---------- Солдаты ----------
-// Пока стоят рядом лицом к камере — удобно смотреть анимации. Расстановку для боя сделаем позже.
-const soldiers = [
-  new Soldier(soldierGltf, { weapon: 'AK', position: new THREE.Vector3(-1.5, 0, 2.5), facing: 0 }),
-  new Soldier(enemyGltf, { weapon: 'AK', position: new THREE.Vector3(1.5, 0, 2.5), facing: 0 }),
-];
-for (const soldier of soldiers) scene.add(soldier.root);
+// Первый бежит по маршруту, перепрыгивает препятствие и открывает огонь по второму.
+// Второй стоит за укрытием лицом к первому (поворот −90° = смотрит в сторону −X).
+// 1.6 м от задней стенки: ближе — автомат (особенно в приседе) протыкает укрытие насквозь.
+const soldierRoute = {
+  points: [new THREE.Vector3(-10, 0, 4), new THREE.Vector3(-1, 0, 4)],
+  jumpOver: [{ position: obstacle.position, height: OBSTACLE_SIZE.y }],
+  endState: 'shoot',
+};
+const soldier = new Soldier(soldierGltf, { name: 'Солдат', weapon: 'AK', route: soldierRoute });
+const enemy = new Soldier(enemyGltf, {
+  name: 'Противник',
+  weapon: 'AK',
+  position: new THREE.Vector3(4.85, 0, 4),
+  facing: -Math.PI / 2,
+  startState: 'duck', // прячется за ящиком, пока его не разнесут
+});
+soldier.target = enemy;
+enemy.target = soldier;
+const soldiers = [soldier, enemy];
+for (const s of soldiers) scene.add(s.root);
 
-// ---------- Проверка анимаций клавишами 1–7 (действует на обоих солдат) ----------
+// ---------- Стрельба и счётчик попаданий ----------
+const hudEl = document.getElementById('hud');
+const shotStats = {};
+const shotLog = [];
+
+function renderHud() {
+  const counts = Object.entries(HIT_LABELS)
+    .map(([type, label]) => `${label}: ${shotStats[type] ?? 0}`)
+    .join(' · ');
+  const health = [...soldiers.map((s) => `${s.name}: ${s.health} HP`), `Ящик: ${crate.status}`].join(' · ');
+  hudEl.innerHTML = `<b>Попадания</b> — ${counts}<br>${health}<br>${shotLog.join('<br>')}`;
+}
+
+const combat = new Combat(scene, physics, {
+  onShot: ({ shooter, type, victim }) => {
+    shotStats[type] = (shotStats[type] ?? 0) + 1;
+    const what = victim ? `${HIT_LABELS[type]} (${victim.name}, осталось ${victim.health} HP)` : HIT_LABELS[type];
+    shotLog.unshift(`${shooter.name} → ${what}`);
+    shotLog.length = Math.min(shotLog.length, 4); // последние 4 выстрела
+    renderHud();
+  },
+});
+for (const s of soldiers) combat.addSoldier(s);
+// Разрушение ящика: облака древесной пыли у точки попадания и над ящиком
+// (в центре ящика облако закрыли бы разлетающиеся доски)
+crate.onBreak = (center, hitPoint) => {
+  combat.spawnPuff(hitPoint, 'cover', 4);
+  combat.spawnPuff(center.setY(1.2), 'cover', 5);
+};
+renderHud();
+
+// ---------- Клик по сцене: первый солдат стреляет в эту точку ----------
+// Клик отличаем от вращения камеры: кнопка отпущена почти там же, где нажата.
+const raycaster = new THREE.Raycaster();
+const pointerDown = new THREE.Vector2();
+renderer.domElement.addEventListener('pointerdown', (e) => pointerDown.set(e.clientX, e.clientY));
+renderer.domElement.addEventListener('pointerup', (e) => {
+  if (e.button !== 0 || pointerDown.distanceTo(new THREE.Vector2(e.clientX, e.clientY)) > 5) return;
+  const ndc = new THREE.Vector2((e.clientX / window.innerWidth) * 2 - 1, -(e.clientY / window.innerHeight) * 2 + 1);
+  raycaster.setFromCamera(ndc, camera);
+  const hit = physics.castRay(raycaster.ray.origin, raycaster.ray.direction, 200);
+  if (!hit) return;
+  // Кликнули по второму солдату — целимся в него, иначе — в точку на полу/укрытии
+  soldier.target = hit.info.type === 'soldier' && hit.info.owner !== soldier ? hit.info.owner : hit.point;
+  soldier.setState('shoot');
+});
+
+// ---------- Проверка анимаций клавишами 1–8 (действует на обоих солдат) ----------
 const KEY_ACTIONS = {
   Digit1: { label: 'бег', run: (s) => s.setState('run') },
   Digit2: { label: 'прыжок', run: (s) => s.jump() },
-  Digit3: { label: 'стрельба', run: (s) => s.setState('shoot') },
+  Digit3: {
+    label: 'стрельба друг в друга',
+    run: (s) => {
+      s.target = s === soldier ? enemy : soldier; // после клика целью могла остаться точка
+      s.setState('shoot');
+    },
+  },
   Digit4: { label: 'idle', run: (s) => s.setState('idle') },
   Digit5: { label: 'урон', run: (s) => s.hit() },
   Digit6: { label: 'присед', run: (s) => s.setState('duck') },
   Digit7: { label: 'смерть', run: (s) => s.die() },
+  Digit8: { label: 'заново (как Reset)', global: () => resetScene() },
 };
 
 window.addEventListener('keydown', (e) => {
   if (e.repeat) return; // зажатая клавиша не должна перезапускать анимацию каждый кадр
   const action = KEY_ACTIONS[e.code.replace('Numpad', 'Digit')]; // цифры и на основной клавиатуре, и на цифровом блоке
-  if (action) soldiers.forEach(action.run);
+  if (!action) return;
+  if (action.global) action.global();
+  else soldiers.forEach(action.run);
 });
 
 document.getElementById('keys-hint').textContent = Object.entries(KEY_ACTIONS)
@@ -178,9 +219,14 @@ document.body.appendChild(stats.dom);
 
 // ---------- Reset ----------
 function resetScene() {
-  // Позже здесь будет пересоздание укрытия и осколков.
-  clearCubes();
-  for (const soldier of soldiers) soldier.reset();
+  combat.reset();
+  crate.reset(); // осколки убираются, доски возвращаются на место, коллайдер — снова целый
+  soldier.target = enemy;
+  enemy.target = soldier;
+  for (const s of soldiers) s.reset();
+  for (const key in shotStats) delete shotStats[key];
+  shotLog.length = 0;
+  renderHud();
   camera.position.copy(CAMERA_START);
   controls.target.copy(CAMERA_TARGET);
   controls.update();
@@ -201,7 +247,9 @@ timer.connect(document); // после возврата на вкладку dt �
 
 function update(dt) {
   // Сюда позже добавится сценарий боя — все получают dt в секундах.
-  for (const soldier of soldiers) soldier.update(dt);
+  for (const s of soldiers) s.update(dt);
+  combat.update(dt); // хитбоксы догоняют солдат, летят трассеры, гаснут вспышки
+  crate.update(dt); // вздрагивание от попаданий, «заморозка» улёгшихся досок
   physics.update(dt);
 }
 
@@ -218,4 +266,4 @@ renderer.setAnimationLoop((timestamp) => {
 loadingEl.remove(); // всё загружено — убираем экран загрузки
 
 // Только в режиме разработки: доступ к объектам сцены из консоли браузера для отладки
-if (import.meta.env.DEV) window.__debug = { scene, camera, physics, soldiers };
+if (import.meta.env.DEV) window.__debug = { renderer, scene, camera, controls, physics, soldiers, combat, crate, shotStats };
