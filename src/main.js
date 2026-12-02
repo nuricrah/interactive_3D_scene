@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import Stats from 'three/addons/libs/stats.module.js';
+import WebGL from 'three/addons/capabilities/WebGL.js';
 import { Physics } from './physics.js';
 import { Soldier, loadSoldierModel } from './soldier.js';
 import { Combat, HIT_LABELS } from './combat.js';
@@ -12,6 +13,15 @@ import './style.css';
 // BASE_URL — корень сайта; так пути к моделям не сломаются, если сайт окажется в подпапке.
 const MODELS_URL = `${import.meta.env.BASE_URL}models/characters/`;
 const loadingEl = document.getElementById('loading');
+
+// three.js рисует только через WebGL 2. Без него (очень старый браузер, отключённое аппаратное
+// ускорение, удалённый рабочий стол) показываем понятное сообщение вместо вечной «Загрузки…».
+if (!WebGL.isWebGL2Available()) {
+  loadingEl.textContent =
+    'Браузер или видеокарта не поддерживают WebGL 2, поэтому 3D-сцена не запустится. ' +
+    'Откройте страницу в свежем Chrome, Edge, Firefox или Safari и проверьте, что включено аппаратное ускорение.';
+  throw new Error('WebGL 2 недоступен');
+}
 
 let physics, soldierGltf, enemyGltf;
 try {
@@ -28,7 +38,9 @@ try {
 
 // ---------- Рендерер: рисует сцену на <canvas> ----------
 const renderer = new THREE.WebGLRenderer({ antialias: true });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2)); // на ретине/4K не рендерим в 3x — бережём FPS
+// На ретине/4K не рендерим в 3x — бережём FPS. Если и так тормозит — снизим ниже (см. главный цикл).
+let pixelRatio = Math.min(window.devicePixelRatio, 2);
+renderer.setPixelRatio(pixelRatio);
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.shadowMap.enabled = true;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -193,6 +205,7 @@ function debugCounters() {
     `шейдеров: ${renderer.info.programs.length}`,
     `вызовов отрисовки: ${renderer.info.render.calls}`,
     `кадр: ${frameMs.toFixed(2)} мс`,
+    `плотность пикселей: ×${pixelRatio}`,
     `память JS: ${heap}`,
   ].join(' · ');
 }
@@ -215,13 +228,15 @@ crate.onBreak = (center, hitPoint) => {
 };
 renderHud();
 
-// ---------- Клик по сцене: первый солдат стреляет в эту точку ----------
-// Клик отличаем от вращения камеры: кнопка отпущена почти там же, где нажата.
+// ---------- Shift + клик по сцене: первый солдат стреляет в эту точку ----------
+// Именно с Shift: обычный случайный клик (проверяющий щёлкнул по сцене, чтобы покрутить камеру)
+// не должен ломать сценарий. Клик отличаем от вращения камеры: кнопка отпущена почти там же.
 const raycaster = new THREE.Raycaster();
 const pointerDown = new THREE.Vector2();
 renderer.domElement.addEventListener('pointerdown', (e) => pointerDown.set(e.clientX, e.clientY));
 renderer.domElement.addEventListener('pointerup', (e) => {
-  if (e.button !== 0 || pointerDown.distanceTo(new THREE.Vector2(e.clientX, e.clientY)) > 5) return;
+  if (e.button !== 0 || !e.shiftKey) return;
+  if (pointerDown.distanceTo(new THREE.Vector2(e.clientX, e.clientY)) > 5) return;
   const ndc = new THREE.Vector2((e.clientX / window.innerWidth) * 2 - 1, -(e.clientY / window.innerHeight) * 2 + 1);
   raycaster.setFromCamera(ndc, camera);
   const hit = physics.castRay(raycaster.ray.origin, raycaster.ray.direction, 200);
@@ -288,7 +303,10 @@ function resetScene() {
   controls.update();
 }
 
-document.getElementById('reset-btn').addEventListener('click', resetScene);
+document.getElementById('reset-btn').addEventListener('click', (e) => {
+  resetScene();
+  e.currentTarget.blur(); // иначе фокус остаётся на кнопке, и пробел/Enter снова жмут Reset
+});
 
 // ---------- Подстройка под размер окна ----------
 window.addEventListener('resize', () => {
@@ -326,8 +344,31 @@ function update(dt) {
   physics.update(dt);
 }
 
+// ---------- Автокачество: если FPS ниже 40, рисуем в меньшем разрешении ----------
+// Самый частый случай «тормозит на чужом компьютере» — слабая видеокарта и 4K/ретина-экран:
+// пикселей в 4 раза больше, чем на обычном. Снижаем плотность пикселей шагами по 0.5, до 1.
+let fpsTime = 0;
+let fpsFrames = 0;
+let warmup = 3; // первые секунды не считаем: компиляция шейдеров и загрузка дают рывки
+
+function adaptQuality(realDt) {
+  if (realDt <= 0) return; // вкладка была скрыта
+  if ((warmup -= realDt) > 0) return;
+  fpsTime += realDt;
+  fpsFrames++;
+  if (fpsTime < 2) return;
+  const fps = fpsFrames / fpsTime;
+  fpsTime = 0;
+  fpsFrames = 0;
+  if (fps < 40 && pixelRatio > 1) {
+    pixelRatio = Math.max(1, pixelRatio - 0.5);
+    renderer.setPixelRatio(pixelRatio);
+  }
+}
+
 renderer.setAnimationLoop((timestamp) => {
   timer.update(timestamp);
+  adaptQuality(timer.getDelta());
   const dt = Math.min(timer.getDelta(), 0.1); // страховка: шаг не больше 0.1 с
 
   const start = performance.now();
