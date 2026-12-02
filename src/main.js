@@ -7,6 +7,7 @@ import { Soldier, loadSoldierModel } from './soldier.js';
 import { Combat, HIT_LABELS } from './combat.js';
 import { Crate } from './crate.js';
 import { Scenario } from './scenario.js';
+import { createBridge } from './bridge.js';
 import './style.css';
 
 // ---------- Загрузка: физика (WebAssembly) и модели — параллельно ----------
@@ -48,24 +49,23 @@ document.body.appendChild(renderer.domElement);
 
 // ---------- Сцена ----------
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x9fb4c7);
-scene.fog = new THREE.Fog(0x9fb4c7, 30, 80); // дальний край пола плавно растворяется
+scene.background = new THREE.Color(0x9bb7d4);
+scene.fog = new THREE.Fog(0x9bb7d4, 42, 130); // дальние берега и река плавно растворяются у горизонта
 
 // ---------- Камера и управление мышкой ----------
-// Единицы измерения — метры. Камера смотрит на точку чуть выше пола (уровень пояса солдата).
-// Всё поле боя (от старта пробежки x = −10 до противника x = 4.85) влезает даже в окно 4:3
-const CAMERA_START = new THREE.Vector3(-2.5, 6.5, 17.5);
-const CAMERA_TARGET = new THREE.Vector3(-2.5, 0.8, 4);
+// Единицы измерения — метры. Камера смотрит на мост сбоку и чуть сверху: видны и бойцы, и опоры с рекой.
+const CAMERA_START = new THREE.Vector3(-2.2, 6.2, 18.2);
+const CAMERA_TARGET = new THREE.Vector3(-2.0, 0.6, 4);
 
-const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.1, 200);
+const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.1, 240);
 camera.position.copy(CAMERA_START);
 
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.target.copy(CAMERA_TARGET);
 controls.enableDamping = true; // плавная инерция при вращении
-controls.maxPolarAngle = Math.PI / 2 - 0.05; // не даём камере уйти под пол
+controls.maxPolarAngle = Math.PI / 2 - 0.04; // не даём камере нырнуть под настил моста
 controls.minDistance = 3;
-controls.maxDistance = 40;
+controls.maxDistance = 42;
 controls.update();
 
 // ---------- Свет ----------
@@ -79,34 +79,17 @@ sun.position.set(10, 15, 8);
 sun.castShadow = true;
 sun.shadow.mapSize.set(2048, 2048);
 // Тени считаются только в этом прямоугольнике вокруг центра — делаем его по размеру «арены»
-sun.shadow.camera.left = -15;
-sun.shadow.camera.right = 15;
-sun.shadow.camera.top = 15;
-sun.shadow.camera.bottom = -15;
+sun.shadow.camera.left = -18;
+sun.shadow.camera.right = 18;
+sun.shadow.camera.top = 18;
+sun.shadow.camera.bottom = -18;
 sun.shadow.camera.near = 1;
-sun.shadow.camera.far = 50;
+sun.shadow.camera.far = 55;
 sun.shadow.bias = -0.0005; // убирает полосатые артефакты («shadow acne»)
 scene.add(sun);
 
-// ---------- Пол ----------
-const floor = new THREE.Mesh(
-  new THREE.PlaneGeometry(60, 60),
-  new THREE.MeshStandardMaterial({ color: 0x6b6e62, roughness: 0.95 }),
-);
-floor.rotation.x = -Math.PI / 2; // плоскость по умолчанию стоит вертикально — кладём её
-floor.receiveShadow = true;
-scene.add(floor);
-
-// Физический пол — толстая плита (1 м), верх ровно на y = 0.
-// Тонкую плоскость быстрые мелкие осколки могли бы «проскочить» за один шаг.
-physics.addFixedBox({ x: 30, y: 0.5, z: 30 }, { x: 0, y: -0.5, z: 0 }, { type: 'floor' });
-
-// Сетка 1×1 м — помогает оценивать размеры, когда начнём расставлять солдат
-const grid = new THREE.GridHelper(60, 60, 0x000000, 0x000000);
-grid.material.transparent = true;
-grid.material.opacity = 0.15;
-grid.position.y = 0.01; // чуть выше пола, чтобы линии не мерцали
-scene.add(grid);
+// ---------- Мост, опоры, берега и река ----------
+const bridge = createBridge(scene, physics);
 
 // ---------- Укрытие: деревянный ящик, который разлетается на доски ----------
 // Высота 1.1 м подобрана по солдату: присевший (макушка 1.28 м) почти целиком за ним,
@@ -115,11 +98,35 @@ scene.add(grid);
 const crate = new Crate(scene, physics, new THREE.Vector3(2.8, 0, 4));
 
 // ---------- Препятствие, через которое прыгает первый солдат ----------
-// Низкий барьер поперёк маршрута: 0.35 м в глубину (вдоль бега), 0.5 м в высоту, 2.2 м в ширину.
+// Дорожный бетонный барьер поперёк моста: 0.35 м в глубину, 0.5 м в высоту, 2.2 м в ширину.
+function makeBarrierTexture() {
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 64;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#9aa0a6';
+  ctx.fillRect(0, 0, 256, 64);
+  // Предупреждающая полоса сверху (жёлто-чёрная штриховка)
+  ctx.fillStyle = '#e0b12e';
+  ctx.fillRect(0, 0, 256, 20);
+  ctx.fillStyle = '#26292e';
+  for (let x = -32; x < 288; x += 32) {
+    ctx.beginPath();
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x + 14, 0);
+    ctx.lineTo(x + 2, 20);
+    ctx.lineTo(x - 12, 20);
+    ctx.closePath();
+    ctx.fill();
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
 const OBSTACLE_SIZE = new THREE.Vector3(0.35, 0.5, 2.2);
 const obstacle = new THREE.Mesh(
   new THREE.BoxGeometry(OBSTACLE_SIZE.x, OBSTACLE_SIZE.y, OBSTACLE_SIZE.z),
-  new THREE.MeshStandardMaterial({ color: 0x8c7b55, roughness: 1 }),
+  new THREE.MeshStandardMaterial({ map: makeBarrierTexture(), roughness: 0.9 }),
 );
 obstacle.position.set(-5, OBSTACLE_SIZE.y / 2, 4);
 obstacle.castShadow = true;
@@ -341,6 +348,7 @@ function update(dt) {
   for (const s of soldiers) s.update(dt);
   combat.update(dt); // хитбоксы догоняют солдат, летят трассеры, гаснут вспышки
   crate.update(dt); // вздрагивание от попаданий, «заморозка» улёгшихся досок
+  bridge.update(dt); // течение реки под мостом
   physics.update(dt);
 }
 

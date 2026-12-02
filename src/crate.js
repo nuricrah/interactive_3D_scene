@@ -156,8 +156,8 @@ export class Crate {
     for (const piece of this.pieces) {
       if (piece.frozen) continue;
       const body = piece.body;
-      if (body.translation().y < -2) {
-        // Улетел за край мира — просто убираем
+      if (body.translation().y < -7.5) {
+        // Улетел с моста под воду — убираем
         this.physics.removeBody(body);
         piece.body = null;
         piece.mesh.removeFromParent();
